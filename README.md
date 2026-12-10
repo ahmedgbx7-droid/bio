@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="bio logo" width="160"></p>
+
 # bio
 
 A small version-control tool in **one C file** that also speaks git.

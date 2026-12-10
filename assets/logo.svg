@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="bio logo">
+  <rect width="512" height="512" fill="#F2F9EE"/>
+
+  <!-- trunk -->
+  <rect x="232" y="390" width="48" height="76" fill="#8B5A2B"/>
+
+  <!-- pointed tree: three simple triangles -->
+  <g fill="#2E9E4F">
+    <path d="M256 60 L360 200 H152 Z"/>
+    <path d="M256 130 L384 290 H128 Z"/>
+    <path d="M256 210 L408 400 H104 Z"/>
+  </g>
+</svg>
