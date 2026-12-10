@@ -1,0 +1,5 @@
+bio
+*.o
+*.so
+.bio/
+.env

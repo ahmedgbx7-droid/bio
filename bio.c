@@ -1,0 +1,1773 @@
+/* bio - simple version control that speaks git.  v0.2
+ *
+ * bio is its own tool: its own store (.bio/), its own SHA-256 snapshots, its own
+ * short commands.  A built-in bridge translates to/from git, so the same folder
+ * also has a normal .git that any git tool or server understands.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <time.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <regex.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <pwd.h>
+#include <signal.h>
+#include <fcntl.h>
+
+#define VERSION "0.2"
+
+/* ================= utils ================= */
+static void die(const char *f, ...) {
+    va_list a; va_start(a, f);
+    fprintf(stderr, "bio: "); vfprintf(stderr, f, a); fputc('\n', stderr);
+    va_end(a); exit(1);
+}
+/* silence strtok deprecation noise on Android clang */
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory"); return p; }
+static void *xr(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) die("out of memory"); return p; }
+static char *xs(const char *s) { size_t n = strlen(s); char *p = xm(n + 1); memcpy(p, s, n + 1); return p; }
+static char *fmt(const char *f, ...) {
+    va_list a; va_start(a, f); char *p = NULL;
+    if (vasprintf(&p, f, a) < 0) die("out of memory");
+    va_end(a); return p;
+}
+
+typedef struct { char *d; size_t n, c; } Buf;
+static void bp(Buf *b, const void *p, size_t n) {
+    if (b->n + n + 1 > b->c) { b->c = (b->n + n + 1) * 2; b->d = xr(b->d, b->c); }
+    if (n) memcpy(b->d + b->n, p, n);
+    b->n += n; b->d[b->n] = 0;
+}
+static void bs(Buf *b, const char *s) { bp(b, s, strlen(s)); }
+static void bf(Buf *b, const char *f, ...) {
+    va_list a; va_start(a, f); char *p = NULL;
+    if (vasprintf(&p, f, a) < 0) die("out of memory");
+    va_end(a); bs(b, p); free(p);
+}
+
+static int isdir(const char *p) { struct stat s; return stat(p, &s) == 0 && S_ISDIR(s.st_mode); }
+static int exists(const char *p) { struct stat s; return lstat(p, &s) == 0; }
+static void mkpar(const char *path) {
+    char *p = xs(path);
+    for (char *q = p + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(p, 0777); *q = '/'; }
+    free(p);
+}
+static void rmpar(const char *path) {
+    char *p = xs(path), *s;
+    while ((s = strrchr(p, '/'))) { *s = 0; if (rmdir(p) != 0) break; }
+    free(p);
+}
+static char *rd(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    Buf b = {0}; char t[65536]; size_t n;
+    while ((n = fread(t, 1, sizeof t, f)) > 0) bp(&b, t, n);
+    fclose(f);
+    if (!b.d) { b.d = xm(1); b.d[0] = 0; }
+    if (len) *len = b.n;
+    return b.d;
+}
+/* atomic: write a temp file next to the target, flush it to disk, then rename over the target.
+ * A crash or power cut leaves either the old file or the new one, never a half-written one. */
+static void wr(const char *path, const void *d, size_t n, int mode) {
+    mkpar(path);
+    const char *sl = strrchr(path, '/');
+    char *tmp = sl ? fmt("%.*s/.bio-tmp-%ld-%s", (int)(sl - path), path, (long)getpid(), sl + 1) : fmt(".bio-tmp-%ld-%s", (long)getpid(), path);
+    FILE *f = fopen(tmp, "wb"); if (!f) die("cannot write %s", path);
+    if (n && fwrite(d, 1, n, f) != n) { fclose(f); unlink(tmp); die("write failed for %s (disk full?)", path); }
+    int inside = !strncmp(path, ".bio/", 5);          /* bio's own store is always flushed; working files are not (speed) */
+    if (fflush(f) != 0 || (inside && fsync(fileno(f)) != 0)) { fclose(f); unlink(tmp); die("write failed for %s", path); }
+    if (fclose(f) != 0) { unlink(tmp); die("write failed for %s", path); }
+    chmod(tmp, mode);
+    if (rename(tmp, path) != 0) { unlink(tmp); die("cannot write %s", path); }
+    free(tmp);
+}
+static void wrs(const char *path, const char *s) { wr(path, s, strlen(s), 0644); }
+static char *readline(const char *path) {
+    size_t n; char *d = rd(path, &n); if (!d) return NULL;
+    while (n && (d[n - 1] == '\n' || d[n - 1] == '\r')) d[--n] = 0;
+    return d;
+}
+static char *join(char **a, int n) {
+    Buf b = {0};
+    for (int i = 0; i < n; i++) { if (i) bs(&b, " "); bs(&b, a[i]); }
+    if (!b.d) b.d = xs("");
+    return b.d;
+}
+static char *shq(const char *s) {
+    Buf b = {0}; bs(&b, "'");
+    for (; *s; s++) { if (*s == '\'') bs(&b, "'\\''"); else bp(&b, s, 1); }
+    bs(&b, "'"); return b.d;
+}
+
+/* ================= hashing ================= */
+static const uint32_t K256[64] = {
+0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void s256blk(uint32_t *h, const uint8_t *p) {
+    uint32_t w[64], a, b, c, d, e, f, g, hh, t1, t2; int i;
+    for (i = 0; i < 16; i++) w[i] = (uint32_t)p[4*i] << 24 | p[4*i+1] << 16 | p[4*i+2] << 8 | p[4*i+3];
+    for (; i < 64; i++) {
+        uint32_t s0 = ROR(w[i-15], 7) ^ ROR(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = ROR(w[i-2], 17) ^ ROR(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 64; i++) {
+        t1 = hh + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
+        t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+static void sha256(const void *d, size_t n, uint8_t o[32]) {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    const uint8_t *p = d; size_t i = 0;
+    for (; i + 64 <= n; i += 64) s256blk(h, p + i);
+    uint8_t t[128] = {0}; size_t r = n - i; if (r) memcpy(t, p + i, r);
+    t[r] = 0x80; size_t tl = r < 56 ? 64 : 128; uint64_t bits = (uint64_t)n * 8;
+    for (int k = 0; k < 8; k++) t[tl - 1 - k] = bits >> (8 * k);
+    s256blk(h, t); if (tl == 128) s256blk(h, t + 64);
+    for (int k = 0; k < 8; k++) { o[4*k] = h[k] >> 24; o[4*k+1] = h[k] >> 16; o[4*k+2] = h[k] >> 8; o[4*k+3] = h[k]; }
+}
+static void s1blk(uint32_t *h, const uint8_t *p) {
+    uint32_t w[80], a, b, c, d, e, f, k, t; int i;
+    for (i = 0; i < 16; i++) w[i] = (uint32_t)p[4*i] << 24 | p[4*i+1] << 16 | p[4*i+2] << 8 | p[4*i+3];
+    for (; i < 80; i++) { t = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]; w[i] = (t << 1) | (t >> 31); }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+        else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+        t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+        e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+static void sha1(const void *d, size_t n, uint8_t o[20]) {
+    uint32_t h[5] = {0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0};
+    const uint8_t *p = d; size_t i = 0;
+    for (; i + 64 <= n; i += 64) s1blk(h, p + i);
+    uint8_t t[128] = {0}; size_t r = n - i; if (r) memcpy(t, p + i, r);
+    t[r] = 0x80; size_t tl = r < 56 ? 64 : 128; uint64_t bits = (uint64_t)n * 8;
+    for (int k = 0; k < 8; k++) t[tl - 1 - k] = bits >> (8 * k);
+    s1blk(h, t); if (tl == 128) s1blk(h, t + 64);
+    for (int k = 0; k < 5; k++) { o[4*k] = h[k] >> 24; o[4*k+1] = h[k] >> 16; o[4*k+2] = h[k] >> 8; o[4*k+3] = h[k]; }
+}
+static void tohex(const uint8_t *o, int n, char *out) {
+    static const char *x = "0123456789abcdef";
+    for (int i = 0; i < n; i++) { out[2*i] = x[o[i] >> 4]; out[2*i+1] = x[o[i] & 15]; }
+    out[2*n] = 0;
+}
+static int hexval(int c) { return isdigit(c) ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
+static void hex2raw(const char *h, uint8_t *o, int n) { for (int i = 0; i < n; i++) o[i] = hexval(h[2*i]) * 16 + hexval(h[2*i+1]); }
+static void hashhex(const void *d, size_t n, char h[65]) { uint8_t o[32]; sha256(d, n, o); tohex(o, 32, h); }
+
+/* ================= processes ================= */
+static char origcwd[PATH_MAX], root[PATH_MAX];
+static int cap_rc;
+static int have_git(void) { static int g = -1; if (g < 0) g = system("git --version >/dev/null 2>&1") == 0; return g; }
+static char *cap(size_t *len, const char *f, ...) {
+    va_list a; va_start(a, f); char *cmd = NULL;
+    if (vasprintf(&cmd, f, a) < 0) die("out of memory");
+    va_end(a);
+    FILE *p = popen(cmd, "r"); Buf b = {0};
+    if (p) {
+        char t[65536]; size_t n;
+        while ((n = fread(t, 1, sizeof t, p)) > 0) bp(&b, t, n);
+        int st = pclose(p); cap_rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    } else cap_rc = -1;
+    free(cmd);
+    if (!b.d) { b.d = xm(1); b.d[0] = 0; }
+    if (len) *len = b.n;
+    return b.d;
+}
+static int run(const char *f, ...) {
+    va_list a; va_start(a, f); char *cmd = NULL;
+    if (vasprintf(&cmd, f, a) < 0) die("out of memory");
+    va_end(a);
+    int st = system(cmd); free(cmd);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static void trim(char *s) { size_t n = strlen(s); while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ')) s[--n] = 0; }
+
+/* ================= object store ================= */
+static void obj_path(const char *h, char *out) { sprintf(out, ".bio/obj/%.2s/%s", h, h + 2); }
+static void put(const void *d, size_t n, char h[65]) {
+    hashhex(d, n, h); char p[200]; obj_path(h, p);
+    if (!exists(p)) wr(p, d, n, 0444);
+}
+static char *get(const char *h, size_t *n) {
+    char p[200]; obj_path(h, p); char *d = rd(p, n);
+    if (!d) die("missing object %s (damaged repository?)", h);
+    return d;
+}
+static int map_get(const char *dir, const char *k, char *out) {
+    char *p = fmt(".bio/map/%s/%s", dir, k); char *r = readline(p); free(p);
+    if (!r) return 0;
+    size_t l = strlen(r); if (l > 64) l = 64;
+    memcpy(out, r, l); out[l] = 0; free(r); return 1;
+}
+static void map_set(const char *dir, const char *k, const char *v) {
+    char *p = fmt(".bio/map/%s/%s", dir, k); char *s = fmt("%s\n", v); wrs(p, s); free(p); free(s);
+}
+static void map_pair(const char *bio, const char *gitsha) { map_set("b2g", bio, gitsha); map_set("g2b", gitsha, bio); }
+
+/* ================= sets ================= */
+typedef struct { char (*k)[65]; char *used; int n, c; } Set;
+static unsigned hstr(const char *s) { unsigned h = 5381; while (*s) h = h * 33 + (unsigned char)*s++; return h; }
+static int sadd(Set *s, const char *k) {
+    if (s->n * 2 >= s->c) {
+        Set o = *s; s->c = s->c ? s->c * 2 : 256; s->n = 0;
+        s->k = xm(s->c * 65); s->used = xm(s->c); memset(s->used, 0, s->c);
+        for (int i = 0; i < o.c; i++) if (o.used[i]) sadd(s, o.k[i]);
+        free(o.k); free(o.used);
+    }
+    unsigned i = hstr(k) & (s->c - 1);
+    while (s->used[i]) { if (!strcmp(s->k[i], k)) return 0; i = (i + 1) & (s->c - 1); }
+    s->used[i] = 1; strcpy(s->k[i], k); s->n++; return 1;
+}
+static int shas(Set *s, const char *k) {
+    if (!s->c) return 0;
+    unsigned i = hstr(k) & (s->c - 1);
+    while (s->used[i]) { if (!strcmp(s->k[i], k)) return 1; i = (i + 1) & (s->c - 1); }
+    return 0;
+}
+
+/* ================= manifests (a snapshot = flat list of files) ================= */
+typedef struct { char *path; int mode; char h[65]; } Ent;
+typedef struct { Ent *e; int n, c; } Man;
+typedef struct { char c; char *p; } Chg;
+static void madd(Man *m, const char *path, int mode, const char *h) {
+    if (m->n == m->c) { m->c = m->c ? m->c * 2 : 64; m->e = xr(m->e, m->c * sizeof(Ent)); }
+    m->e[m->n].path = xs(path); m->e[m->n].mode = mode; strcpy(m->e[m->n].h, h); m->n++;
+}
+static int ecmp(const void *a, const void *b) { return strcmp(((const Ent *)a)->path, ((const Ent *)b)->path); }
+static void msort(Man *m) { if (m->n) qsort(m->e, m->n, sizeof(Ent), ecmp); }
+static Ent *mfind(Man *m, const char *p) {
+    int lo = 0, hi = m->n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcmp(p, m->e[mid].path);
+        if (!c) return &m->e[mid];
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return NULL;
+}
+static void mser(Man *m, Buf *b) {
+    for (int i = 0; i < m->n; i++) {
+        bf(b, "%d %s ", m->e[i].mode, m->e[i].h);
+        for (const char *p = m->e[i].path; *p; p++) {
+            if (*p == '\n') bs(b, "\\n"); else if (*p == '\\') bs(b, "\\\\"); else bp(b, p, 1);
+        }
+        bs(b, "\n");
+    }
+}
+static void unesc(char *s) {
+    char *o = s;
+    for (; *s; s++) {
+        if (s[0] == '\\' && s[1] == 'n') { *o++ = '\n'; s++; }
+        else if (s[0] == '\\' && s[1] == '\\') { *o++ = '\\'; s++; }
+        else *o++ = *s;
+    }
+    *o = 0;
+}
+static void mparse(char *d, Man *m) {
+    for (char *l = strtok(d, "\n"); l; l = strtok(NULL, "\n")) {
+        char *sp = strchr(l, ' '); if (!sp) continue;
+        char *h = sp + 1, *sp2 = strchr(h, ' '); if (!sp2) continue;
+        *sp2 = 0; unesc(sp2 + 1); madd(m, sp2 + 1, atoi(l), h);
+    }
+    msort(m);
+}
+static int mdiff(Man *a, Man *b, Chg **out) {
+    Chg *r = NULL; int n = 0, i = 0, j = 0;
+    while (i < a->n || j < b->n) {
+        int c = i >= a->n ? 1 : j >= b->n ? -1 : strcmp(a->e[i].path, b->e[j].path);
+        char t = 0; const char *p;
+        if (c < 0) { t = 'D'; p = a->e[i].path; i++; }
+        else if (c > 0) { t = 'A'; p = b->e[j].path; j++; }
+        else {
+            if (strcmp(a->e[i].h, b->e[j].h) || a->e[i].mode != b->e[j].mode) t = 'M';
+            p = a->e[i].path; i++; j++;
+        }
+        if (t) { r = xr(r, (n + 1) * sizeof(Chg)); r[n].c = t; r[n].p = (char *)p; n++; }
+    }
+    *out = r; return n;
+}
+
+/* ================= commits ================= */
+typedef struct { char tree[65]; char par[16][65]; int np; char *author; char *committer; long ts; char *msg; } Cm;
+static void rcm(const char *h, Cm *c) {
+    size_t n; char *d = get(h, &n); memset(c, 0, sizeof *c);
+    char *p = d;
+    while (*p && *p != '\n') {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        size_t l = e - p;
+        if (!strncmp(p, "tree ", 5) && l >= 69) memcpy(c->tree, p + 5, 64);
+        else if (!strncmp(p, "parent ", 7) && l >= 71 && c->np < 16) memcpy(c->par[c->np++], p + 7, 64);
+        else if (!strncmp(p, "author ", 7)) { c->author = xm(l); memcpy(c->author, p + 7, l - 7); c->author[l - 7] = 0; }
+        else if (!strncmp(p, "committer ", 10)) { c->committer = xm(l); memcpy(c->committer, p + 10, l - 10); c->committer[l - 10] = 0; }
+        p = *e ? e + 1 : e;
+    }
+    if (*p == '\n') p++;
+    c->msg = xs(p);
+    if (c->author) {
+        char *t = xs(c->author), *s = strrchr(t, ' ');
+        if (s) { *s = 0; s = strrchr(t, ' '); if (s) c->ts = atol(s + 1); }
+        free(t);
+    }
+}
+static void mload_tree(const char *t, Man *m) { size_t n; char *d = get(t, &n); mparse(d, m); }
+static void mload(const char *commit, Man *m) {
+    if (!commit) return;
+    Cm c; rcm(commit, &c); mload_tree(c.tree, m);
+}
+static const char *home_dir(void);
+static char *ident(void) {
+    static char *id; if (id) return id;
+    const char *h = home_dir(); char *p = fmt("%s/.bioconfig", h ? h : "."), *nm = NULL, *em = NULL;
+    char *d = rd(p, NULL);
+    if (d) { char *nl = strchr(d, '\n'); if (nl) { *nl = 0; nm = d; em = nl + 1; char *e2 = strchr(em, '\n'); if (e2) *e2 = 0; } }
+    if ((!nm || !*nm) && have_git()) {
+        char *x = cap(NULL, "git config user.name 2>/dev/null"), *y = cap(NULL, "git config user.email 2>/dev/null");
+        trim(x); trim(y); if (*x && *y) { nm = x; em = y; }
+    }
+    if (!nm || !*nm) { nm = "bio user"; em = "bio@localhost"; }
+    id = fmt("%s <%s>", nm, em); return id;
+}
+static char *who_line(int committer) {
+    const char *n = getenv(committer ? "GIT_COMMITTER_NAME" : "GIT_AUTHOR_NAME"), *e = getenv(committer ? "GIT_COMMITTER_EMAIL" : "GIT_AUTHOR_EMAIL");
+    if (n && e && *n && *e) return fmt("%s <%s>", n, e);
+    return ident();
+}
+static void tzstr(char out[16]) {
+    time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm); long off = tm.tm_gmtoff / 60, a = off < 0 ? -off : off;
+    snprintf(out, 16, "%c%02d%02d", off < 0 ? '-' : '+', (int)((a / 60) % 100), (int)(a % 60));
+}
+static void mkcommit(const char *tree, char **par, int np, const char *msg, char out[65]) {
+    Buf b = {0}; bf(&b, "tree %s\n", tree); char tz[16]; tzstr(tz); long now = (long)time(NULL);
+    for (int i = 0; i < np; i++) bf(&b, "parent %s\n", par[i]);
+    bf(&b, "author %s %ld %s\ncommitter %s %ld %s\n\n%s\n", who_line(0), now, tz, who_line(1), now, tz, msg);
+    put(b.d, b.n, out);
+}
+
+/* ================= refs & HEAD ================= */
+static int valid_name(const char *s) {
+    if (!*s || s[0] == '-' || s[0] == '/' || s[strlen(s) - 1] == '/' || strstr(s, "..") || strstr(s, "//")) return 0;
+    for (; *s; s++) if ((unsigned char)*s < 33 || strchr("~^:?*[\\", *s)) return 0;
+    return 1;
+}
+static char *ref_get(const char *name) {
+    if (!valid_name(name)) return NULL;
+    char *p = fmt(".bio/refs/%s", name), *r = readline(p); free(p); return r;
+}
+static void ref_set(const char *name, const char *h) { char *p = fmt(".bio/refs/%s", name), *s = fmt("%s\n", h); wrs(p, s); free(p); free(s); }
+static char *head_raw(void) { return readline(".bio/HEAD"); }
+static char *cur_branch(void) { char *h = head_raw(); return (h && !strncmp(h, "ref: ", 5)) ? h + 5 : NULL; }
+static char *head_commit(void) {
+    char *h = head_raw(); if (!h) return NULL;
+    if (!strncmp(h, "ref: ", 5)) return ref_get(h + 5);
+    return h;
+}
+static void set_head_branch(const char *n) { char *s = fmt("ref: %s\n", n); wrs(".bio/HEAD", s); free(s); }
+static void set_head_commit(const char *h) { char *s = fmt("%s\n", h); wrs(".bio/HEAD", s); free(s); }
+static void advance(const char *h) { char *b = cur_branch(); if (b) ref_set(b, h); else set_head_commit(h); }
+
+typedef struct { char *name; char h[65]; } Ref;
+static Ref *refs; static int nrefs, crefs;
+static void walk_refs(const char *rel) {
+    char *d = rel[0] ? fmt(".bio/refs/%s", rel) : xs(".bio/refs");
+    DIR *D = opendir(d); free(d); if (!D) return;
+    struct dirent *e;
+    while ((e = readdir(D))) {
+        if (e->d_name[0] == '.') continue;
+        char *r = rel[0] ? fmt("%s/%s", rel, e->d_name) : xs(e->d_name), *p = fmt(".bio/refs/%s", r);
+        if (isdir(p)) walk_refs(r);
+        else {
+            char *h = readline(p);
+            if (h && strlen(h) == 64) {
+                if (nrefs == crefs) { crefs = crefs ? crefs * 2 : 16; refs = xr(refs, crefs * sizeof(Ref)); }
+                refs[nrefs].name = xs(r); strcpy(refs[nrefs].h, h); nrefs++;
+            }
+        }
+        free(p);
+    }
+    closedir(D);
+}
+static int refcmp(const void *a, const void *b) { return strcmp(((const Ref *)a)->name, ((const Ref *)b)->name); }
+static void load_refs(void) { nrefs = 0; walk_refs(""); if (nrefs) qsort(refs, nrefs, sizeof(Ref), refcmp); }
+
+static int is_sha1(const char *s);
+static int import_rev(const char *sha);
+static int have_git(void);
+static int resolve(const char *s, char out[65]) {
+    char *r = ref_get(s);
+    if (r && strlen(r) == 64) { strcpy(out, r); return 1; }
+    if (*s && !strchr(s, '\'') && !strchr(s, '`') && !strchr(s, '$') && isdir(".git") && have_git()) {   /* git tags */
+        char *q = shq(s), *o = cap(NULL, "git rev-parse --verify -q \"refs/tags/\"%s\"^{commit}\" 2>/dev/null", q); trim(o);
+        char bt[65];
+        if (is_sha1(o) && import_rev(o) && map_get("g2b", o, bt)) { strcpy(out, bt); return 1; }
+    }
+    size_t l = strlen(s);
+    if (l < 4 || l > 64) return 0;
+    for (size_t i = 0; i < l; i++) if (hexval(s[i]) < 0) return 0;
+    char *dp = fmt(".bio/obj/%.2s", s); DIR *D = opendir(dp); free(dp);
+    if (!D) return 0;
+    struct dirent *e; int found = 0;
+    while ((e = readdir(D))) {
+        if (strncmp(e->d_name, s + 2, l - 2)) continue;
+        char full[400]; snprintf(full, sizeof full, "%.2s%s", s, e->d_name);
+        if (strlen(full) != 64) continue;
+        size_t n; char *d = get(full, &n);
+        if (n > 5 && !strncmp(d, "tree ", 5)) { if (found) { closedir(D); return 0; } strcpy(out, full); found = 1; }
+    }
+    closedir(D); return found;
+}
+
+/* ================= working tree ================= */
+/* ---- ignore rules: git semantics (nested .gitignore, !negation, **, dir-only, anchored) ---- */
+typedef struct { char *pat; char *base; int neg, dironly, anchored; } Pat;
+static Pat *pats; static int npat, cpat;
+static Man *trk;                 /* files already saved: ignore rules never hide these (like git) */
+static int is_sha1(const char *s);
+
+/* glob with * ? [..] \x and ** (zero or more directories) */
+static int gm(const char *p, const char *s) {
+    while (*p) {
+        if (p[0] == '*' && p[1] == '*') {
+            if (p[2] == '/') {
+                const char *q = p + 3;
+                if (gm(q, s)) return 1;
+                for (const char *t = s; *t; t++) if (*t == '/' && gm(q, t + 1)) return 1;
+                return 0;
+            }
+            if (!p[2]) return *s != 0;
+            p += 2;
+            for (;;) { if (gm(p, s)) return 1; if (!*s) return 0; s++; }
+        }
+        if (*p == '*') {
+            p++;
+            for (;;) { if (gm(p, s)) return 1; if (!*s || *s == '/') return 0; s++; }
+        }
+        if (*p == '?') { if (!*s || *s == '/') return 0; p++; s++; continue; }
+        if (*p == '[') {
+            const char *q = p + 1; int neg = 0, ok = 0;
+            if (*q == '!' || *q == '^') { neg = 1; q++; }
+            const char *first = q;
+            if (!*s || *s == '/') return 0;
+            while (*q && (*q != ']' || q == first)) {
+                if (q[1] == '-' && q[2] && q[2] != ']') { if ((unsigned char)*s >= (unsigned char)q[0] && (unsigned char)*s <= (unsigned char)q[2]) ok = 1; q += 3; }
+                else { if (*s == *q) ok = 1; q++; }
+            }
+            if (*q != ']') return 0;
+            if (ok == neg) return 0;
+            p = q + 1; s++; continue;
+        }
+        if (*p == '\\' && p[1]) p++;
+        if (*p != *s) return 0;
+        p++; s++;
+    }
+    return !*s;
+}
+static void add_pat(const char *line, const char *base) {
+    char *l = xs(line); size_t n = strlen(l);
+    while (n && (l[n-1] == '\r' || (l[n-1] == ' ' && (n < 2 || l[n-2] != '\\')))) l[--n] = 0;
+    if (!n || l[0] == '#') { free(l); return; }
+    Pat p; memset(&p, 0, sizeof p); char *q = l;
+    if (q[0] == '!') { p.neg = 1; q++; } else if (q[0] == '\\' && (q[1] == '!' || q[1] == '#')) q++;
+    size_t m = strlen(q); if (m && q[m-1] == '/') { p.dironly = 1; q[--m] = 0; }
+    if (!m) { free(l); return; }
+    if (strchr(q, '/')) { p.anchored = 1; if (q[0] == '/') q++; }
+    p.pat = xs(q); p.base = xs(base); free(l);
+    if (npat == cpat) { cpat = cpat ? cpat * 2 : 64; pats = xr(pats, cpat * sizeof(Pat)); }
+    pats[npat++] = p;
+}
+static void add_pat_file(const char *path, const char *base) {
+    char *d = rd(path, NULL); if (!d) return; char *l = d;
+    while (*l) { char *e = strchr(l, '\n'); if (e) *e = 0; add_pat(l, base); if (!e) break; l = e + 1; }
+    free(d);
+}
+/* lowest priority first: .git/info/exclude and .biignore; each folder's .gitignore is added while scanning */
+static void load_ignore(void) { npat = 0; add_pat_file(".git/info/exclude", ""); add_pat_file(".biignore", ""); }
+static int ignored(const char *rel, int isdir) {
+    int res = 0;
+    for (int i = 0; i < npat; i++) {
+        Pat *p = &pats[i]; if (p->dironly && !isdir) continue;
+        const char *s = rel; size_t bl = strlen(p->base);
+        if (bl) { if (strncmp(rel, p->base, bl) || rel[bl] != '/') continue; s = rel + bl + 1; }
+        int m;
+        if (p->anchored) m = gm(p->pat, s);
+        else { const char *b2 = strrchr(s, '/'); m = gm(p->pat, b2 ? b2 + 1 : s); }
+        if (m) res = !p->neg;
+    }
+    return res;
+}
+static int has_tracked_under(const char *rel) {
+    if (!trk || !trk->n) return 0;
+    char *pre = fmt("%s/", rel); size_t l = strlen(pre); int lo = 0, hi = trk->n - 1, res = 0;
+    while (lo <= hi) { int mid = (lo + hi) / 2; if (strcmp(trk->e[mid].path, pre) < 0) lo = mid + 1; else hi = mid - 1; }
+    if (lo < trk->n && !strncmp(trk->e[lo].path, pre, l)) res = 1;
+    free(pre); return res;
+}
+/* .bio/cache: "size mtime_s mtime_ns hash path" - lets bio skip hashing files that did not change */
+typedef struct { char *p; long long sz, ms; long ns; char h[65]; } CE;
+static CE *cc_old, *cc_new; static int ncc_old, ncc_new, ccap_new, cc_changed, cc_ok;
+#ifdef __APPLE__
+#define ST_MT(st) ((st).st_mtimespec)
+#else
+#define ST_MT(st) ((st).st_mtim)
+#endif
+static int cecmp(const void *a, const void *b) { return strcmp(((const CE *)a)->p, ((const CE *)b)->p); }
+static void cache_load(void) {
+    cc_ok = !getenv("BIO_NOCACHE"); ncc_old = ncc_new = 0; cc_changed = 0; if (!cc_ok) return;
+    size_t n; char *d = rd(".bio/cache", &n); if (!d) { cc_changed = 1; return; }
+    int cap2 = 0;
+    for (char *l = d; *l; ) {
+        char *e = strchr(l, '\n'); if (e) *e = 0;
+        CE c; char hh[70]; int off = 0;
+        if (sscanf(l, "%lld %lld %ld %64s %n", &c.sz, &c.ms, &c.ns, hh, &off) == 4 && strlen(hh) == 64 && l[off]) {
+            if (ncc_old == cap2) { cap2 = cap2 ? cap2 * 2 : 256; cc_old = xr(cc_old, cap2 * sizeof(CE)); }
+            c.p = xs(l + off); strcpy(c.h, hh); cc_old[ncc_old++] = c;
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    free(d); if (ncc_old) qsort(cc_old, ncc_old, sizeof(CE), cecmp);
+}
+static const char *cache_get(const char *rel, const struct stat *st) {
+    if (!cc_ok || !ncc_old) return NULL;
+    CE k; k.p = (char *)rel; CE *c = bsearch(&k, cc_old, ncc_old, sizeof(CE), cecmp);
+    if (c && c->sz == (long long)st->st_size && c->ms == (long long)ST_MT(*st).tv_sec && c->ns == (long)ST_MT(*st).tv_nsec) return c->h;
+    return NULL;
+}
+static void cache_note(const char *rel, const struct stat *st, const char *h, int was_hit) {
+    if (!cc_ok || strchr(rel, '\n')) return;
+    if (!was_hit) { cc_changed = 1; if (ST_MT(*st).tv_sec >= time(NULL) - 2) return; }   /* too fresh to trust: it could change again within the same clock tick */
+    if (ncc_new == ccap_new) { ccap_new = ccap_new ? ccap_new * 2 : 256; cc_new = xr(cc_new, ccap_new * sizeof(CE)); }
+    CE c = {xs(rel), (long long)st->st_size, (long long)ST_MT(*st).tv_sec, (long)ST_MT(*st).tv_nsec, {0}}; strcpy(c.h, h); cc_new[ncc_new++] = c;
+}
+static void cache_save(void) {
+    if (!cc_ok) return;
+    if (ncc_new != ncc_old) cc_changed = 1;
+    if (cc_changed) { Buf b = {0}; for (int i = 0; i < ncc_new; i++) bf(&b, "%lld %lld %ld %s %s\n", cc_new[i].sz, cc_new[i].ms, cc_new[i].ns, cc_new[i].h, cc_new[i].p); wr(".bio/cache", b.d ? b.d : "", b.n, 0644); }
+    for (int i = 0; i < ncc_new; i++) free(cc_new[i].p);
+    for (int i = 0; i < ncc_old; i++) free(cc_old[i].p);
+    free(cc_new); free(cc_old); cc_new = cc_old = NULL; ncc_new = ncc_old = ccap_new = 0;
+}
+static void scan(Man *m, const char *dir, int store) {
+    DIR *D = opendir(dir[0] ? dir : "."); if (!D) return;
+    int mark = npat;
+    { char *gi = dir[0] ? fmt("%s/.gitignore", dir) : xs(".gitignore"); add_pat_file(gi, dir); free(gi); }
+    struct dirent *e;
+    while ((e = readdir(D))) {
+        const char *nm = e->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..") || !strcmp(nm, ".bio") || !strcmp(nm, ".git") || !strncmp(nm, ".bio-tmp-", 9)) continue;
+        char *rel = dir[0] ? fmt("%s/%s", dir, nm) : xs(nm);
+        struct stat st;
+        if (lstat(rel, &st)) { free(rel); continue; }
+        int isd = S_ISDIR(st.st_mode);
+        int tracked = trk && (isd ? (has_tracked_under(rel) || mfind(trk, rel) != NULL) : mfind(trk, rel) != NULL);
+        if (!tracked && ignored(rel, isd)) { free(rel); continue; }
+        char h[65];
+        if (isd) {
+            char *gp = fmt("%s/.git", rel); int sub = exists(gp); free(gp);
+            if (sub) {   /* nested repository = submodule: remember only which commit it is at */
+                if (have_git()) {
+                    char *q = shq(rel), *o = cap(NULL, "git -C %s rev-parse HEAD 2>/dev/null", q); trim(o);
+                    if (is_sha1(o)) madd(m, rel, 160000, o);
+                    free(o); free(q);
+                }
+            } else scan(m, rel, store);
+        }
+        else if (S_ISLNK(st.st_mode)) {
+            char t[PATH_MAX]; ssize_t n = readlink(rel, t, sizeof t - 1);
+            if (n >= 0) { if (store) put(t, n, h); else hashhex(t, n, h); madd(m, rel, 120000, h); }
+        } else if (S_ISREG(st.st_mode)) {
+            int mode = (st.st_mode & 0100) ? 100755 : 100644; const char *ch = cache_get(rel, &st); char op[200];
+            if (ch && (!store || (obj_path(ch, op), exists(op)))) { strcpy(h, ch); madd(m, rel, mode, h); cache_note(rel, &st, h, 1); }
+            else {
+                size_t n; char *d = rd(rel, &n);
+                if (d) { if (store) put(d, n, h); else hashhex(d, n, h); madd(m, rel, mode, h); cache_note(rel, &st, h, 0); free(d); }
+            }
+        }
+        free(rel);
+    }
+    closedir(D);
+    npat = mark;
+}
+static void scan_all(Man *m, int store) {
+    Man hm = {0}; mload(head_commit(), &hm); trk = &hm;
+    cache_load(); scan(m, "", store); cache_save(); trk = NULL; msort(m);
+    int add = 0;   /* submodule folders that are not checked out keep their saved commit */
+    for (int i = 0; i < hm.n; i++) if (hm.e[i].mode == 160000 && !mfind(m, hm.e[i].path)) {
+        char *gp = fmt("%s/.git", hm.e[i].path); int has = exists(gp); free(gp);
+        if (!has) { madd(m, hm.e[i].path, 160000, hm.e[i].h); add = 1; }
+    }
+    if (add) msort(m);
+}
+static void write_ent(const Ent *e) {
+    if (e->mode == 160000) { mkpar(e->path); if (!isdir(e->path)) mkdir(e->path, 0777); return; }   /* submodules are managed by git */
+    size_t n; char *d = get(e->h, &n);
+    if (e->mode == 120000) { mkpar(e->path); unlink(e->path); char *t = xm(n + 1); memcpy(t, d, n); t[n] = 0; if (symlink(t, e->path)) die("cannot link %s", e->path); free(t); }
+    else wr(e->path, d, n, e->mode == 100755 ? 0755 : 0644);
+    free(d);
+}
+/* make the folder look exactly like the snapshot */
+static void restore_tree(Man *t) {
+    Man w = {0}; scan_all(&w, 0);
+    for (int i = 0; i < w.n; i++) if (!mfind(t, w.e[i].path) && w.e[i].mode != 160000) { unlink(w.e[i].path); rmpar(w.e[i].path); }
+    for (int i = 0; i < t->n; i++) {
+        if (t->e[i].mode == 160000) { write_ent(&t->e[i]); continue; }
+        Ent *x = mfind(&w, t->e[i].path);
+        if (x && !strcmp(x->h, t->e[i].h) && x->mode == t->e[i].mode) continue;
+        write_ent(&t->e[i]);
+    }
+}
+static int is_dirty(void) {
+    Man h = {0}, w = {0}; Chg *c; mload(head_commit(), &h); scan_all(&w, 0); return mdiff(&h, &w, &c);
+}
+
+/* ================= history graph ================= */
+static void ancestors(const char *start, Set *s) {
+    char **st = xm(sizeof(char *)); int n = 0, cap2 = 1;
+    st[n++] = xs(start);
+    while (n) {
+        char *h = st[--n];
+        if (sadd(s, h)) {
+            Cm c; rcm(h, &c);
+            for (int i = 0; i < c.np; i++) { if (n == cap2) { cap2 *= 2; st = xr(st, cap2 * sizeof(char *)); } st[n++] = xs(c.par[i]); }
+        }
+        free(h);
+    }
+    free(st);
+}
+static int is_anc(const char *a, const char *b) { Set s = {0}; ancestors(b, &s); return shas(&s, a); }
+static char *merge_base(const char *a, const char *b) {
+    Set s = {0}, seen = {0}; ancestors(a, &s);
+    int qn = 0, qc = 16, qi = 0; char **q = xm(qc * sizeof(char *)); q[qn++] = xs(b);
+    while (qi < qn) {
+        char *h = q[qi++];
+        if (!sadd(&seen, h)) continue;
+        if (shas(&s, h)) return h;
+        Cm c; rcm(h, &c);
+        for (int i = 0; i < c.np; i++) { if (qn == qc) { qc *= 2; q = xr(q, qc * sizeof(char *)); } q[qn++] = xs(c.par[i]); }
+    }
+    return NULL;
+}
+
+/* ================= git bridge: import ================= */
+static int import_blob(const char *g, char out[65]) {
+    if (map_get("g2b", g, out)) return 1;
+    size_t n; char *d = cap(&n, "git cat-file blob %s 2>/dev/null", g);
+    if (cap_rc != 0) return 0;
+    put(d, n, out); map_pair(out, g); free(d); return 1;
+}
+static void import_one(const char *c) {
+    size_t n; char *t = cap(&n, "git cat-file commit %s", c);
+    char tree[41] = "", *author = NULL, *committer = NULL, par[16][41]; int np = 0; char *p = t;
+    while (*p && *p != '\n') {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        size_t l = e - p;
+        if (!strncmp(p, "tree ", 5) && l >= 45) { memcpy(tree, p + 5, 40); tree[40] = 0; }
+        else if (!strncmp(p, "parent ", 7) && l >= 47 && np < 16) { memcpy(par[np], p + 7, 40); par[np][40] = 0; np++; }
+        else if (!strncmp(p, "author ", 7) && !author) { author = xm(l); memcpy(author, p + 7, l - 7); author[l - 7] = 0; }
+        else if (!strncmp(p, "committer ", 10) && !committer) { committer = xm(l); memcpy(committer, p + 10, l - 10); committer[l - 10] = 0; }
+        p = *e ? e + 1 : e;
+    }
+    if (*p == '\n') p++;
+    size_t ln; char *l = cap(&ln, "git ls-tree -r -z %s", c);
+    Man m = {0}; char *q = l;
+    while (q < l + ln) {
+        char *s1 = strchr(q, ' '); if (!s1) break; *s1 = 0;
+        char *type = s1 + 1, *s2 = strchr(type, ' '); if (!s2) break; *s2 = 0;
+        char *sha = s2 + 1, *tab = strchr(sha, '\t'); if (!tab) break; *tab = 0;
+        char *path = tab + 1; char *next = path + strlen(path) + 1;
+        if (!strcmp(type, "blob")) {
+            char bh[65];
+            if (import_blob(sha, bh)) madd(&m, path, !strcmp(q, "100755") ? 100755 : !strcmp(q, "120000") ? 120000 : 100644, bh);
+        } else if (!strcmp(type, "commit")) madd(&m, path, 160000, sha);
+        q = next;
+    }
+    msort(&m);
+    Buf tb = {0}; mser(&m, &tb); char th[65]; put(tb.d, tb.n, th);
+    Buf cb = {0}; bf(&cb, "tree %s\n", th);
+    for (int i = 0; i < np; i++) { char bp2[65]; if (map_get("g2b", par[i], bp2)) bf(&cb, "parent %s\n", bp2); }
+    bf(&cb, "author %s\n", author ? author : "bio user <bio@localhost> 0 +0000");
+    if (committer) bf(&cb, "committer %s\n", committer);
+    bf(&cb, "\n%s", p);
+    char ch[65]; put(cb.d, cb.n, ch); map_pair(ch, c);
+    free(t); free(l);
+}
+static int is_sha1(const char *s) { if (strlen(s) != 40) return 0; for (int i = 0; i < 40; i++) if (hexval(s[i]) < 0) return 0; return 1; }
+static int import_rev(const char *sha) {
+    char b[65]; if (!is_sha1(sha)) return 0;
+    if (map_get("g2b", sha, b)) return 1;
+    char *l = cap(NULL, "git rev-list --reverse --topo-order %s 2>/dev/null", sha);
+    if (cap_rc != 0) return 0;
+    for (char *s = strtok(l, "\n"); s; s = strtok(NULL, "\n")) if (is_sha1(s) && !map_get("g2b", s, b)) import_one(s);
+    return map_get("g2b", sha, b);
+}
+static char *skips[64]; static int nskips;
+static void sync_import(void) {
+    if (!isdir(".git") || !have_git() || exists(".bio/nosync")) return;
+    char *o = cap(NULL, "git for-each-ref --format='%%(objectname) %%(refname)' refs/heads 2>/dev/null");
+    for (char *l = strtok(o, "\n"); l; l = strtok(NULL, "\n")) {
+        if (strlen(l) < 52 || strncmp(l + 41, "refs/heads/", 11)) continue;
+        l[40] = 0; const char *sha = l, *name = l + 52; char bt[65];
+        if (!import_rev(sha) || !map_get("g2b", sha, bt)) continue;
+        char *cur = ref_get(name);
+        if (!cur) ref_set(name, bt);
+        else if (strcmp(cur, bt)) {
+            if (is_anc(bt, cur)) { /* bio is ahead; export will update git */ }
+            else if (is_anc(cur, bt)) ref_set(name, bt);
+            else { fprintf(stderr, "bio: branch '%s' differs between bio and git; leaving git's copy alone\n", name); if (nskips < 64) skips[nskips++] = xs(name); }
+        }
+    }
+    char *gh = readline(".git/HEAD"), *rec = readline(".bio/gitHEAD");
+    if (gh && (!rec || strcmp(gh, rec))) {
+        if (!strncmp(gh, "ref: refs/heads/", 16)) { char *r = ref_get(gh + 16); if (r) set_head_branch(gh + 16); }
+        else if (is_sha1(gh)) { char b[65]; if (import_rev(gh) && map_get("g2b", gh, b)) set_head_commit(b); }
+        char *s = fmt("%s\n", gh); wrs(".bio/gitHEAD", s);
+    }
+}
+
+/* ================= git bridge: export ================= */
+static void gwrite_obj(const char *type, const void *d, size_t n, char hex[41]) {
+    Buf b = {0}; bf(&b, "%s %zu", type, n); bp(&b, "", 1); bp(&b, d, n);
+    uint8_t o[20]; sha1(b.d, b.n, o); tohex(o, 20, hex);
+    char *p = fmt(".git/objects/%.2s/%s", hex, hex + 2);
+    if (!exists(p)) {
+        Buf z = {0}; bp(&z, "\x78\x01", 2); size_t off = 0;
+        do {
+            size_t l = b.n - off; if (l > 65535) l = 65535;
+            uint8_t h[5] = {(uint8_t)(off + l == b.n), l & 255, l >> 8, (~l) & 255, ((~l) >> 8) & 255};
+            bp(&z, h, 5); bp(&z, b.d + off, l); off += l;
+        } while (off < b.n);
+        uint32_t A = 1, B = 0;
+        for (size_t i = 0; i < b.n; i++) { A = (A + (uint8_t)b.d[i]) % 65521; B = (B + A) % 65521; }
+        uint8_t ad[4] = {B >> 8, B, A >> 8, A}; bp(&z, ad, 4);
+        wr(p, z.d, z.n, 0444); free(z.d);
+    }
+    free(p); free(b.d);
+}
+static void bgit(const char *bio, char out[41]) {
+    if (map_get("b2g", bio, out)) return;
+    size_t n; char *d = get(bio, &n); gwrite_obj("blob", d, n, out); map_pair(bio, out); free(d);
+}
+static void tree_build(Ent *e, int n, size_t plen, char out[41]) {
+    Buf t = {0}; int i = 0;
+    while (i < n) {
+        const char *name = e[i].path + plen, *sl = strchr(name, '/'); uint8_t raw[20]; char g[41];
+        if (!sl) { if (e[i].mode == 160000) strcpy(g, e[i].h); else bgit(e[i].h, g); hex2raw(g, raw, 20); bf(&t, "%d %s", e[i].mode, name); bp(&t, "", 1); bp(&t, raw, 20); i++; }
+        else {
+            size_t nl = sl - name; int j = i;
+            while (j < n && !strncmp(e[j].path + plen, name, nl) && e[j].path[plen + nl] == '/') j++;
+            tree_build(e + i, j - i, plen + nl + 1, g); hex2raw(g, raw, 20);
+            bf(&t, "40000 %.*s", (int)nl, name); bp(&t, "", 1); bp(&t, raw, 20); i = j;
+        }
+    }
+    gwrite_obj("tree", t.d ? t.d : "", t.n, out); free(t.d);
+}
+static void export_commit(const char *h, char out[41]) {
+    if (map_get("b2g", h, out)) return;
+    Cm c; rcm(h, &c); char pg[16][41];
+    for (int i = 0; i < c.np; i++) export_commit(c.par[i], pg[i]);
+    Man m = {0}; mload_tree(c.tree, &m); char t[41]; tree_build(m.e, m.n, 0, t);
+    Buf b = {0}; bf(&b, "tree %s\n", t);
+    for (int i = 0; i < c.np; i++) bf(&b, "parent %s\n", pg[i]);
+    bf(&b, "author %s\ncommitter %s\n\n%s", c.author, c.committer ? c.committer : c.author, c.msg);
+    gwrite_obj("commit", b.d, b.n, out); map_pair(h, out);
+}
+static void sync_export(void) {
+    if (exists(".bio/nosync")) return;
+    if (!isdir(".git")) {
+        if (!(have_git() && run("git init -q") == 0)) {
+            mkdir(".git", 0777); mkdir(".git/objects", 0777); mkdir(".git/refs", 0777);
+            mkdir(".git/refs/heads", 0777); mkdir(".git/refs/tags", 0777);
+            wrs(".git/config", "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
+        }
+    }
+    { char *ex = rd(".git/info/exclude", NULL);
+      if (!ex || !strstr(ex, ".bio/")) { Buf eb = {0}; if (ex) bs(&eb, ex); if (eb.n && eb.d[eb.n-1] != '\n') bs(&eb, "\n"); bs(&eb, ".bio/\n"); wr(".git/info/exclude", eb.d, eb.n, 0644); } }
+    load_refs(); int changed = 0;
+    for (int i = 0; i < nrefs; i++) {
+        int skip = 0; for (int k = 0; k < nskips; k++) if (!strcmp(skips[k], refs[i].name)) skip = 1;
+        if (skip) continue;
+        char g[41]; export_commit(refs[i].h, g);
+        char *p = fmt(".git/refs/heads/%s", refs[i].name), *old = readline(p);
+        if (!old || strcmp(old, g)) { char *s = fmt("%s\n", g); wrs(p, s); changed = 1; }
+    }
+    char *hr = head_raw(), *want = NULL;
+    if (hr && !strncmp(hr, "ref: ", 5)) want = fmt("ref: refs/heads/%s", hr + 5);
+    else if (hr) { char g[41]; export_commit(hr, g); want = xs(g); }
+    if (want) {
+        char *gh = readline(".git/HEAD");
+        if (!gh || strcmp(gh, want)) { char *s = fmt("%s\n", want); wrs(".git/HEAD", s); changed = 1; }
+        char *s = fmt("%s\n", want); wrs(".bio/gitHEAD", s);
+    }
+    if ((changed || !exists(".git/index")) && have_git() && head_commit()) run("git reset -q >/dev/null 2>&1");
+}
+
+
+/* ================= safety nets, git hooks, plugins ================= */
+static int opt_force, opt_nohook, explicit_save, save_rc;
+static int save_impl(const char *msg, int quiet);
+
+/* ---- secrets guard ---- */
+static int name_is_secret(const char *rel) {
+    const char *b = strrchr(rel, '/'); b = b ? b + 1 : rel;
+    static const char *bad[] = {".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+                                "credentials.json", "service-account*.json", ".netrc", ".pgpass", "*.kdbx", NULL};
+    static const char *safe[] = {"*.example", "*.sample", "*.template", "*.dist", "*.pub", NULL};
+    for (int i = 0; safe[i]; i++) if (gm(safe[i], b)) return 0;
+    for (int i = 0; bad[i]; i++) if (gm(bad[i], b)) return 1;
+    return 0;
+}
+static const char *secret_content(const char *d) {
+    static const struct { const char *re, *what; int icase; } rx[] = {
+        {"-----BEGIN ([A-Z]+ )?PRIVATE KEY", "private key", 0}, {"AKIA[0-9A-Z]{16}", "AWS access key", 0},
+        {"gh[pousr]_[A-Za-z0-9]{36,}", "GitHub token", 0}, {"xox[abprs]-[A-Za-z0-9-]{10,}", "Slack token", 0},
+        {"AIza[0-9A-Za-z_-]{35}", "Google API key", 0}, {"sk_live_[0-9a-zA-Z]{24,}", "Stripe live key", 0},
+        {"[0-9]{8,10}:AA[A-Za-z0-9_-]{33}", "Telegram bot token", 0},
+        {"sk-(ant-|proj-)?[A-Za-z0-9_-]{32,}", "OpenAI/Anthropic API key", 0},
+        {"(password|passwd|api_?key|secret)[[:space:]]*[=:][[:space:]]*[\"'][A-Za-z0-9_/+=.@!#$%^&*-]{8,}[\"']", "hard-coded password/key", 1},
+        {NULL, NULL, 0}};
+    for (int i = 0; rx[i].re; i++) {
+        regex_t r; if (regcomp(&r, rx[i].re, REG_EXTENDED | REG_NOSUB | (rx[i].icase ? REG_ICASE : 0))) continue;
+        int hit = regexec(&r, d, 0, NULL, 0) == 0; regfree(&r);
+        if (hit) return rx[i].what;
+    }
+    return NULL;
+}
+static int in_allow(const char *allow, const char *path) {
+    if (!allow) return 0;
+    size_t pl = strlen(path); const char *l = allow;
+    while (*l) {
+        const char *e = strchr(l, '\n'); size_t n = e ? (size_t)(e - l) : strlen(l);
+        while (n && (l[n-1] == '\r' || l[n-1] == ' ')) n--;
+        if (n == pl && !strncmp(l, path, n)) return 1;
+        if (!e) break;
+        l = e + 1;
+    }
+    return 0;
+}
+static int secrets_ok(Man *w, Chg *c, int nc) {
+    char *allow = rd(".bio/secrets-allow", NULL); Buf rep = {0}; int bad = 0;
+    for (int i = 0; i < nc; i++) {
+        if (c[i].c == 'D') continue;
+        Ent *e = mfind(w, c[i].p); if (!e || e->mode == 160000 || e->mode == 120000) continue;
+        if (in_allow(allow, c[i].p)) continue;
+        const char *why = NULL;
+        if (name_is_secret(c[i].p)) why = "secret-looking file name";
+        else {
+            size_t n; char *d = get(e->h, &n);
+            if (n < (2u << 20) && !memchr(d, 0, n)) why = secret_content(d);
+            free(d);
+        }
+        if (why) { bf(&rep, "  %s  (%s)\n", c[i].p, why); bad++; }
+    }
+    if (!bad) return 1;
+    fprintf(stderr, "bio: not saved - possible secrets in this save:\n%s", rep.d);
+    fprintf(stderr, "Keep them out: add the file to .gitignore.   They are fine: bio save -f   (or list the path in .bio/secrets-allow)\n");
+    return 0;
+}
+/* ---- Git LFS: bio can't store those files properly yet, so refuse instead of corrupting them ---- */
+static int lfs_ok(Chg *c, int nc) {
+    char *ga = rd(".gitattributes", NULL); if (!ga || !strstr(ga, "filter=lfs")) return 1;
+    int bad = 0; char *l = ga;
+    while (*l) {
+        char *e = strchr(l, '\n'); if (e) *e = 0;
+        if (strstr(l, "filter=lfs")) {
+            char *pat = xs(l); char *sp = strpbrk(pat, " \t"); if (sp) *sp = 0;
+            const char *pp = pat[0] == '/' ? pat + 1 : pat;
+            for (int i = 0; i < nc; i++) {
+                if (c[i].c == 'D') continue;
+                const char *b = strrchr(c[i].p, '/'); b = b ? b + 1 : c[i].p;
+                if (strchr(pp, '/') ? gm(pp, c[i].p) : gm(pp, b)) { if (!bad) fprintf(stderr, "bio: these files are tracked by Git LFS, which bio can't store yet:\n"); fprintf(stderr, "  %s\n", c[i].p); bad++; }
+            }
+            free(pat);
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    if (bad) fprintf(stderr, "Commit them with git instead:  git add <file> && git commit   (bio will pick the commit up)\n");
+    return !bad;
+}
+/* ---- git hooks (pre-commit, commit-msg, post-commit; honours core.hooksPath) ---- */
+static int run_hook(const char *name, const char *arg) {
+    if (!isdir(".git") || !have_git()) return 0;
+    char *o = cap(NULL, "git config --get core.hooksPath 2>/dev/null"); trim(o);
+    char *dir = *o ? (o[0] == '/' ? xs(o) : fmt("%s/%s", root, o)) : fmt("%s/.git/hooks", root);
+    char *p = fmt("%s/%s", dir, name);
+    if (access(p, X_OK)) return 0;
+    char *q = shq(p), *a = arg ? shq(arg) : xs("");
+    return run("%s %s", q, a);
+}
+
+/* ---- plugins ---- */
+static const char PLUGIN_H[] =
+"/* bio_plugin.h - everything a bio plugin can use.\n"
+" *\n"
+" * A plugin is ONE .c file in your extensions folder:  NAME.c   (see: bio config)\n"
+" * bio compiles it by itself the first time (and again whenever you edit it) and runs it:\n"
+" *\n"
+" *      bio NAME args...        runs  bio_run()\n"
+" *\n"
+" * Optional extras (define only what you need):\n"
+" *      const char *bio_help;                                   one line shown by  bio plugin list\n"
+" *      int  bio_before_save(const bio_api *bio, const char *message);   return non-zero to CANCEL a save\n"
+" *      void bio_after_save (const bio_api *bio, const char *id, const char *message);\n"
+" * A plugin that fails to compile CANCELS the save (its before-hook cannot run). Fix it or: bio plugin rm NAME\n"
+" *\n"
+" * The same plugins work in every bio folder.  Choose the folder:  bio config extensions <folder>\n"
+" * They live outside the repository, so a repository can't ship code to you.\n"
+" */\n"
+"#ifndef BIO_PLUGIN_H\n"
+"#define BIO_PLUGIN_H\n"
+"#include <stddef.h>\n"
+"#define BIO_API_VERSION 1\n"
+"\n"
+"typedef struct bio_api {\n"
+"    int         version;                       /* BIO_API_VERSION */\n"
+"    const char *root;                          /* the repository folder (also the current folder while you run) */\n"
+"    const char *cwd;                           /* the folder the user typed the command in */\n"
+"    const char *(*head)(void);                 /* id of the current version, NULL if nothing is saved yet */\n"
+"    const char *(*branch)(void);               /* current branch name, NULL when looking at an old version */\n"
+"    int   (*sh)(const char *fmt, ...);         /* run a shell command; returns its exit code */\n"
+"    char *(*sh_out)(const char *fmt, ...);     /* run a shell command and return its output (free() it) */\n"
+"    int   (*changes)(void (*cb)(char kind, const char *path, void *user), void *user); /* unsaved changes, kind = A/M/D; returns how many */\n"
+"    char *(*file_at)(const char *rev, const char *path, size_t *len); /* a file as it was in a version/branch (free() it), NULL if absent */\n"
+"    int   (*history)(int limit, void (*cb)(const char *id, const char *author, long time, const char *message, void *user), void *user);\n"
+"    int   (*save)(const char *message);        /* save everything now; returns 1 if a version was made */\n"
+"    void  (*fail)(const char *fmt, ...);       /* print \"bio: ...\" and stop */\n"
+"    const char *extensions;                    /* the extensions folder (keep your plugin's own data there) */\n"
+"} bio_api;\n"
+"\n"
+"#endif\n";
+
+typedef struct bio_api {
+    int version; const char *root, *cwd;
+    const char *(*head)(void); const char *(*branch)(void);
+    int (*sh)(const char *, ...); char *(*sh_out)(const char *, ...);
+    int (*changes)(void (*)(char, const char *, void *), void *);
+    char *(*file_at)(const char *, const char *, size_t *);
+    int (*history)(int, void (*)(const char *, const char *, long, const char *, void *), void *);
+    int (*save)(const char *); void (*fail)(const char *, ...);
+    const char *extensions;
+} bio_api;
+static const char *api_head(void) { return head_commit(); }
+static const char *api_branch(void) { return cur_branch(); }
+static int api_sh(const char *f, ...) {
+    va_list a; va_start(a, f); char *cmd = NULL; if (vasprintf(&cmd, f, a) < 0) die("out of memory"); va_end(a);
+    return run("%s", cmd);
+}
+static char *api_sh_out(const char *f, ...) {
+    va_list a; va_start(a, f); char *cmd = NULL; if (vasprintf(&cmd, f, a) < 0) die("out of memory"); va_end(a);
+    return cap(NULL, "%s", cmd);
+}
+static int api_changes(void (*cb)(char, const char *, void *), void *u) {
+    Man h = {0}, w = {0}; Chg *c; mload(head_commit(), &h); scan_all(&w, 0); int n = mdiff(&h, &w, &c);
+    for (int i = 0; i < n; i++) cb(c[i].c, c[i].p, u);
+    return n;
+}
+static char *api_file_at(const char *rev, const char *path, size_t *len) {
+    char t[65]; const char *r = rev;
+    if (!r || !strcmp(r, "HEAD")) { r = head_commit(); if (!r) return NULL; strcpy(t, r); }
+    else if (!resolve(r, t)) return NULL;
+    Man m = {0}; mload(t, &m); Ent *e = mfind(&m, path);
+    if (!e || e->mode == 160000) return NULL;
+    return get(e->h, len);
+}
+static int api_history(int limit, void (*cb)(const char *, const char *, long, const char *, void *), void *u) {
+    char *h = head_commit(); int n = 0;
+    while (h && (limit <= 0 || n < limit)) {
+        Cm c; rcm(h, &c); cb(h, c.author ? c.author : "", c.ts, c.msg, u); n++;
+        h = c.np ? xs(c.par[0]) : NULL;
+    }
+    return n;
+}
+static int api_save(const char *msg) { int e = explicit_save; explicit_save = 0; int r = save_impl(msg, 1); explicit_save = e; return r; }
+static void api_fail(const char *f, ...) {
+    va_list a; va_start(a, f); fprintf(stderr, "bio: "); vfprintf(stderr, f, a); fputc('\n', stderr); va_end(a); exit(1);
+}
+static const char *ext_dir(void);
+static bio_api the_api;
+static const bio_api *api(void) {
+    if (!the_api.version) {
+        the_api = (bio_api){1, root, origcwd, api_head, api_branch, api_sh, api_sh_out, api_changes, api_file_at, api_history, api_save, api_fail, ext_dir()};
+    }
+    return &the_api;
+}
+/* ---- global settings (like git's --global config): one small file, not tied to any repository ----
+ * file:   $BIO_CONFIG, else <home>/.bio-settings   lines like:   extensions=/some/folder
+ * bio config                  show settings        bio config extensions <folder>   choose the extensions folder */
+static int is_abs_path(const char *p) {
+    return p[0] == '/' || p[0] == '\\' || (isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\'));
+}
+static const char *home_dir(void) {
+    static char hd[PATH_MAX]; if (hd[0]) return hd;
+    const char *h = getenv("HOME");
+    if (!h || !*h || !strcmp(h, "/")) h = getenv("USERPROFILE");             /* Windows shells (MSYS2, Git Bash, Cygwin) */
+    if (!h || !*h || !strcmp(h, "/")) { struct passwd *pw = getpwuid(getuid()); h = (pw && pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : NULL; }
+    if ((!h || !strcmp(h, "/")) && getuid() == 0) h = "/root";
+    if (!h || !*h) return NULL;
+    snprintf(hd, sizeof hd, "%s", h); return hd;
+}
+/* "~/x" -> home/x ; relative -> relative to where the user is ; absolute (/x or C:\x) stays */
+static char *abs_user_path(const char *p) {
+    char *r;
+    if (p[0] == '~' && (p[1] == 0 || p[1] == '/' || p[1] == '\\')) { const char *h = home_dir(); if (!h) die("cannot find your home folder for '%s'", p); r = fmt("%s%s", h, p + 1); }
+    else if (is_abs_path(p)) r = xs(p);
+    else r = fmt("%s/%s", origcwd, p);
+    size_t l = strlen(r); while (l > 1 && (r[l - 1] == '/' || r[l - 1] == '\\') && !(l == 3 && r[1] == ':')) r[--l] = 0;
+    return r;
+}
+static char *config_path(void) {
+    const char *e = getenv("BIO_CONFIG"); if (e && *e) return abs_user_path(e);
+    const char *h = home_dir(); return h ? fmt("%s/.bio-settings", h) : NULL;
+}
+static char *config_get(const char *key) {
+    char *cp = config_path(); if (!cp) return NULL; char *d = rd(cp, NULL); free(cp); if (!d) return NULL;
+    size_t kl = strlen(key); char *val = NULL;
+    for (char *l = d; *l; ) {
+        char *e = strchr(l, '\n'); if (e) *e = 0;
+        size_t n = strlen(l); while (n && (l[n-1] == '\r' || l[n-1] == ' ')) l[--n] = 0;
+        if (!strncmp(l, key, kl) && l[kl] == '=') { free(val); val = xs(l + kl + 1); }
+        if (!e) break; l = e + 1;
+    }
+    free(d); return val;
+}
+static void config_set(const char *key, const char *value) {
+    char *cp = config_path(); if (!cp) die("cannot find your home folder (set BIO_CONFIG=/some/file)");
+    char *d = rd(cp, NULL); Buf b = {0}; size_t kl = strlen(key);
+    for (char *l = d ? d : (char *)""; *l; ) {
+        char *e = strchr(l, '\n'); size_t n = e ? (size_t)(e - l) : strlen(l);
+        if (!(n > kl && !strncmp(l, key, kl) && l[kl] == '=') && n) { bp(&b, l, n); bs(&b, "\n"); }
+        if (!e) break; l = e + 1;
+    }
+    bf(&b, "%s=%s\n", key, value); wr(cp, b.d, b.n, 0644); free(cp);
+}
+/* the extensions folder, first match wins:  $BIO_EXTENSIONS  >  "bio config extensions"  >  <home>/extensions */
+static char extdir[PATH_MAX];
+static int ext_find(void) {
+    if (extdir[0]) return 1;
+    char *p = NULL; const char *e = getenv("BIO_EXTENSIONS");
+    if (e && *e) p = abs_user_path(e);
+    if (!p) { char *c = config_get("extensions"); if (c && *c) p = abs_user_path(c); free(c); }
+    if (!p) { const char *h = home_dir(); if (!h) return 0; p = fmt("%s/extensions", h); }
+    snprintf(extdir, sizeof extdir, "%s", p); free(p); return 1;
+}
+static const char *ext_dir(void) {
+    if (!ext_find()) die("cannot find your home folder: choose the folder with  bio config extensions <folder>");
+    return extdir;
+}
+#if defined(__APPLE__)
+#define SO_EXT "dylib"
+#define SO_FLAGS "-dynamiclib"
+#elif defined(__CYGWIN__) || defined(__MSYS__) || defined(_WIN32)
+#define SO_EXT "dll"
+#define SO_FLAGS "-shared"
+#else
+#define SO_EXT "so"
+#define SO_FLAGS "-shared -fPIC"
+#endif
+static int valid_plugin_name(const char *n) {
+    if (!*n) return 0;
+    for (; *n; n++) if (!isalnum((unsigned char)*n) && *n != '_' && *n != '-') return 0;
+    return 1;
+}
+static int plug_exists(const char *name) {
+    if (!valid_plugin_name(name) || !ext_find()) return 0;
+    char *p = fmt("%s/%s.c", ext_dir(), name); int ok = exists(p); free(p); return ok;
+}
+static void plug_header(void) {
+    char *hp = fmt("%s/bio_plugin.h", ext_dir()); mkpar(hp); mkdir(ext_dir(), 0777);
+    char *cur = rd(hp, NULL);
+    if (!cur || strcmp(cur, PLUGIN_H)) wrs(hp, PLUGIN_H);
+    free(cur); free(hp);
+}
+/* compile when the source (or bio's header) changed since the last build, then load it */
+static void *plug_load(const char *name, int force, int quiet) {
+    plug_header();
+    const char *ed = ext_dir();
+    char *src = fmt("%s/%s.c", ed, name), *so = fmt("%s/build/%s." SO_EXT, ed, name), *hf = fmt("%s/build/%s.hash", ed, name);
+    size_t n; char *code = rd(src, &n); if (!code) { if (!quiet) fprintf(stderr, "bio: no plugin '%s'\n", name); return NULL; }
+    const char *cc = getenv("CC"); if (!cc || !*cc) cc = "cc";
+    Buf key = {0}; bp(&key, code, n); bs(&key, PLUGIN_H); bs(&key, cc); char hh[65]; hashhex(key.d, key.n, hh);
+    char *old = readline(hf);
+    if (force || !old || strcmp(old, hh) || !exists(so)) {
+        { char *bd = fmt("%s/build", ed); mkdir(bd, 0777); free(bd); }
+        char *log = fmt("%s/build/%s.log", ed, name);
+        char *qs = shq(src), *qo = shq(so), *ql = shq(log);
+        if (!quiet) fprintf(stderr, "bio: building plugin '%s'...\n", name);
+        char *qi = shq(ed);
+        int rc = run("%s " SO_FLAGS " -O2 -Wall -I%s -o %s %s 2>%s", cc, qi, qo, qs, ql);
+        if (rc) {
+            char *e = rd(log, NULL); fprintf(stderr, "bio: plugin '%s' does not compile:\n%s", name, e ? e : "(no output)");
+            unlink(hf); return NULL;
+        }
+        char *s = fmt("%s\n", hh); wrs(hf, s);
+    }
+    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+    if (!h) fprintf(stderr, "bio: cannot load plugin '%s': %s\n", name, dlerror());
+    return h;
+}
+static int plug_run(const char *name, int argc, char **argv) {
+    void *h = plug_load(name, 0, 0); if (!h) return 1;
+    int (*fn)(const bio_api *, int, char **) = (int (*)(const bio_api *, int, char **))dlsym(h, "bio_run");
+    if (!fn) { fprintf(stderr, "bio: plugin '%s' has no bio_run()\n", name); return 1; }
+    char **av = xm((argc + 2) * sizeof(char *)); av[0] = (char *)name; for (int i = 0; i < argc; i++) av[i + 1] = argv[i]; av[argc + 1] = NULL;
+    return fn(api(), argc + 1, av);
+}
+static int pcmp2(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int plug_names(char ***out) {
+    DIR *D = opendir(ext_dir()); char **v = NULL; int n = 0; if (!D) { *out = NULL; return 0; }
+    struct dirent *e;
+    while ((e = readdir(D))) {
+        size_t l = strlen(e->d_name); if (l < 3 || strcmp(e->d_name + l - 2, ".c")) continue;
+        char *nm = xs(e->d_name); nm[l - 2] = 0; if (!valid_plugin_name(nm)) { free(nm); continue; }
+        v = xr(v, (n + 1) * sizeof(char *)); v[n++] = nm;
+    }
+    closedir(D); if (n) qsort(v, n, sizeof(char *), pcmp2); *out = v; return n;
+}
+/* run bio_before_save / bio_after_save of every plugin; before-hooks can cancel the save */
+static int plug_hooks(int after, const char *id, const char *msg) {
+    char **names; int n = plug_names(&names);
+    for (int i = 0; i < n; i++) {
+        void *h = plug_load(names[i], 0, 1);
+        if (!h) {
+            if (!after) { fprintf(stderr, "bio: save cancelled - plugin '%s' does not work (fix it, or remove it: bio plugin rm %s)\n", names[i], names[i]); return 0; }
+            continue;
+        }
+        if (!after) {
+            int (*fn)(const bio_api *, const char *) = (int (*)(const bio_api *, const char *))dlsym(h, "bio_before_save");
+            if (fn && fn(api(), msg)) { fprintf(stderr, "bio: save cancelled by plugin '%s'\n", names[i]); return 0; }
+        } else {
+            void (*fn)(const bio_api *, const char *, const char *) = (void (*)(const bio_api *, const char *, const char *))dlsym(h, "bio_after_save");
+            if (fn) fn(api(), id, msg);
+        }
+    }
+    return 1;
+}
+static int cmd_config(char **a, int n) {
+    if (!n) {
+        char *cp = config_path(); char *c = config_get("extensions");
+        printf("settings file : %s\nextensions    : %s%s\n", cp ? cp : "(none)", ext_find() ? ext_dir() : "(unknown)",
+               getenv("BIO_EXTENSIONS") ? "   (from $BIO_EXTENSIONS)" : (c && *c) ? "   (from bio config)" : "   (default: <home>/extensions)");
+        return 0;
+    }
+    if (!strcmp(a[0], "extensions")) {
+        if (n == 1) { puts(ext_dir()); return 0; }
+        if (!strcmp(a[1], "--reset")) { config_set("extensions", ""); puts("extensions folder is back to the default"); return 0; }
+        char *p = abs_user_path(a[1]); config_set("extensions", p); printf("extensions folder: %s\n", p);
+        if (!isdir(p)) printf("(it does not exist yet; bio makes it when you run: bio plugin new <name>)\n");
+        return 0;
+    }
+    die("usage: bio config [extensions [<folder> | --reset]]");
+    return 1;
+}
+static int cmd_plugin(char **a, int n) {
+    const char *sub = n ? a[0] : "list";
+    if (!strcmp(sub, "new")) {
+        if (n < 2 || !valid_plugin_name(a[1])) die("usage: bio plugin new <name>   (letters, digits, - and _)");
+        plug_header(); char *p = fmt("%s/%s.c", ext_dir(), a[1]);
+        if (exists(p)) die("plugin '%s' already exists", a[1]);
+        char *t = fmt(
+"#include \"bio_plugin.h\"\n#include <stdio.h>\n\nconst char *bio_help = \"%s: show what changed since the last save\";\n\n"
+"static void show(char kind, const char *path, void *user) { (void)user; printf(\"  %%c  %%s\\n\", kind, path); }\n\n"
+"/* bio %s ...   */\nint bio_run(const bio_api *bio, int argc, char **argv) {\n    (void)argc; (void)argv;\n"
+"    int n = bio->changes(show, NULL);\n    printf(\"%%d change(s) on %%s\\n\", n, bio->branch() ? bio->branch() : \"(old version)\");\n    return 0;\n}\n\n"
+"/* optional: return non-zero to cancel a save\nint bio_before_save(const bio_api *bio, const char *message) { return 0; }\n*/\n", a[1], a[1]);
+        wrs(p, t); printf("created %s\nEdit it, then run:  bio %s   (it compiles by itself)\n", p, a[1]); return 0;
+    }
+    if (!strcmp(sub, "list")) {
+        char **names; int c = plug_names(&names);
+        if (!c) { printf("no plugins yet in %s\nMake one:  bio plugin new <name>\n", ext_dir()); return 0; }
+        for (int i = 0; i < c; i++) {
+            void *h = plug_load(names[i], 0, 1); const char *help = h ? (const char *)dlsym(h, "bio_help") : NULL;
+            const char *hp = help ? *(const char *const *)dlsym(h, "bio_help") : (h ? "" : "(does not compile - run: bio plugin build)");
+            printf("  %-14s %s\n", names[i], hp);
+        }
+        return 0;
+    }
+    if (!strcmp(sub, "build")) {
+        char **names; int c; if (n > 1) { names = &a[1]; c = 1; } else c = plug_names(&names); int bad = 0;
+        for (int i = 0; i < c; i++) { if (!plug_load(names[i], 1, 0)) bad++; else printf("built %s\n", names[i]); }
+        return bad ? 1 : 0;
+    }
+    if (!strcmp(sub, "rm")) {
+        if (n < 2 || !valid_plugin_name(a[1])) die("usage: bio plugin rm <name>");
+        char *p = fmt("%s/%s.c", ext_dir(), a[1]), *s = fmt("%s/build/%s." SO_EXT, ext_dir(), a[1]), *hh = fmt("%s/build/%s.hash", ext_dir(), a[1]);
+        if (!exists(p)) die("no plugin '%s'", a[1]);
+        unlink(p); unlink(s); unlink(hh); printf("removed %s\n", a[1]); return 0;
+    }
+    if (!strcmp(sub, "path")) { puts(ext_dir()); return 0; }
+    die("usage: bio plugin [new <name> | list | build [name] | rm <name> | path]");
+    return 1;
+}
+
+/* ================= commands ================= */
+/* one bio command at a time per folder: .bio/LOCK holds the pid of the running one */
+static char lockpath[PATH_MAX + 16]; static int lock_mine;
+static void lock_release(void) { if (lock_mine) { unlink(lockpath); lock_mine = 0; } }
+static void lock_signal(int sg) { if (lock_mine) unlink(lockpath); _exit(128 + sg); }
+static void lock_take(void) {
+    if (getenv("BIO_LOCKED")) return;                 /* a git hook or plugin started by bio itself */
+    snprintf(lockpath, sizeof lockpath, "%s/.bio/LOCK", root);
+    for (int tries = 0; tries < 100; tries++) {
+        int fd = open(lockpath, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd >= 0) {
+            char b[32]; int l = snprintf(b, sizeof b, "%ld\n", (long)getpid()); if (write(fd, b, l) < 0) {} close(fd);
+            lock_mine = 1; atexit(lock_release); setenv("BIO_LOCKED", "1", 1);
+            signal(SIGINT, lock_signal); signal(SIGTERM, lock_signal); signal(SIGHUP, lock_signal);
+            return;
+        }
+        char *o = readline(lockpath); long pid = o ? atol(o) : 0;
+        if (pid > 0 && kill((pid_t)pid, 0) != 0 && errno == ESRCH) { unlink(lockpath); continue; }   /* the owner is gone */
+        if (!o && !exists(lockpath)) continue;
+        usleep(100000);
+    }
+    die("another bio command is running in this folder (if not, delete .bio/LOCK)");
+}
+static void require_repo(void) { 
+    char d[PATH_MAX];
+    if (!getcwd(d, sizeof d)) die("cannot read current folder");
+    for (;;) {
+        char *p = fmt("%s/.bio", d); int ok = isdir(p); free(p);
+        if (ok) { strcpy(root, d); if (chdir(root)) die("cannot enter %s", root); return; }
+        char *s = strrchr(d, '/');
+        if (!s || (s == d && d[1] == 0)) break;
+        if (s == d) d[1] = 0; else *s = 0;
+    }
+    die("not a bio folder here. Start one with:  bio make");
+}
+
+static void make_dirs(void) {
+    mkdir(".bio", 0777); mkdir(".bio/obj", 0777); mkdir(".bio/refs", 0777); mkdir(".bio/map", 0777);
+    mkdir(".bio/map/b2g", 0777); mkdir(".bio/map/g2b", 0777);
+    wrs(".bio/HEAD", "ref: main\n");
+}
+static int cmd_make(void) {
+    if (isdir(".bio")) { puts("already a bio folder"); return 0; }
+    make_dirs();
+    if (!getcwd(root, sizeof root)) die("cannot read current folder");
+    load_ignore(); sync_import();
+    if (head_commit()) { printf("bio folder created (history imported from git)\n"); }
+    else puts("bio folder created. Next:  bio save \"first version\"");
+    return 0;
+}
+
+static char *auto_msg(Chg *c, int n) {
+    Buf b = {0}; bs(&b, "update ");
+    if (n <= 3) { for (int i = 0; i < n; i++) { if (i) bs(&b, ", "); const char *s = strrchr(c[i].p, '/'); bs(&b, s ? s + 1 : c[i].p); } }
+    else bf(&b, "%d files", n);
+    return b.d;
+}
+static int save_impl(const char *msg, int quiet) {
+    Man w = {0}, h = {0}; scan_all(&w, 1);
+    char *hc = head_commit(); mload(hc, &h);
+    char *mh = readline(".bio/MERGE_HEAD"), *gm = NULL;
+    if (!mh && isdir(".git") && have_git() && exists(".git/MERGE_HEAD")) {
+        char *sha = readline(".git/MERGE_HEAD"), b[65];
+        if (sha && import_rev(sha) && map_get("g2b", sha, b)) gm = xs(b);
+        unlink(".git/MERGE_HEAD"); unlink(".git/MERGE_MSG"); unlink(".git/MERGE_MODE");
+    }
+    Chg *c; int nc = mdiff(&h, &w, &c);
+    if (!nc && !mh && !gm) { if (!quiet) puts("nothing to save: everything is already saved"); return 0; }
+    char *m = (msg && *msg) ? xs(msg) : mh ? xs("finish merge") : gm ? xs("merge") : auto_msg(c, nc);
+    if (explicit_save) {
+        if (!lfs_ok(c, nc)) { save_rc = 1; return 0; }
+        if (!opt_force && !secrets_ok(&w, c, nc)) { save_rc = 1; return 0; }
+        if (!plug_hooks(0, NULL, m)) { save_rc = 1; return 0; }
+        if (!opt_nohook && isdir(".git") && have_git()) {
+            run("git add -A >/dev/null 2>&1");
+            int hrc = run_hook("pre-commit", NULL);
+            if (hrc) { run("git reset -q >/dev/null 2>&1"); fprintf(stderr, "bio: not saved - the pre-commit hook failed (skip it with: bio save -n)\n"); save_rc = 1; return 0; }
+            char *mf = fmt("%s\n", m); wrs(".git/COMMIT_EDITMSG", mf);
+            hrc = run_hook("commit-msg", ".git/COMMIT_EDITMSG");
+            if (hrc) { run("git reset -q >/dev/null 2>&1"); fprintf(stderr, "bio: not saved - the commit-msg hook rejected the message\n"); save_rc = 1; return 0; }
+            char *nm = readline(".git/COMMIT_EDITMSG"); if (nm && *nm) m = nm;
+        }
+    }
+    Buf tb = {0}; mser(&w, &tb); char t[65]; put(tb.d, tb.n, t);
+    char *par[2]; int np = 0; if (hc) par[np++] = hc; if (mh) par[np++] = mh; if (gm) par[np++] = gm;
+    char out[65]; mkcommit(t, par, np, m, out);
+    if (explicit_save) { char *s2 = fmt("%s\n", out); wrs(".bio/LAST_SAVE", s2); }
+    char *br = cur_branch(); advance(out); unlink(".bio/MERGE_HEAD");
+    if (!quiet) {
+        printf("saved %.8s on %s: %s (%d file%s changed)\n", out, br ? br : "(detached)", m, nc, nc == 1 ? "" : "s");
+        if (!br) puts("note: you are not on a branch. Keep this with:  bio br <name>");
+    }
+    return 1;
+}
+static int cmd_save(char **a, int n) {
+    while (n && a[0][0] == '-' && a[0][1]) {
+        if (!strcmp(a[0], "-f") || !strcmp(a[0], "--force")) opt_force = 1;
+        else if (!strcmp(a[0], "-n") || !strcmp(a[0], "--no-verify")) opt_nohook = 1;
+        else if (!strcmp(a[0], "-m") && n > 1) { a++; n--; break; }
+        a++; n--;
+    }
+    char *msg = join(a, n); explicit_save = 1; unlink(".bio/LAST_SAVE");
+    int saved = save_impl(msg, 0); explicit_save = 0;
+    if (saved) {
+        sync_export();
+        run_hook("post-commit", NULL);
+        char *id = readline(".bio/LAST_SAVE"); plug_hooks(1, id ? id : "", msg);
+    }
+    return save_rc;
+}
+static int cmd_status(void) {
+    char *b = cur_branch(); Man h = {0}, w = {0}; Chg *c;
+    mload(head_commit(), &h); scan_all(&w, 0); int n = mdiff(&h, &w, &c);
+    if (b) printf("branch: %s\n", b); else { char *hc = head_commit(); printf("viewing old version %.8s (detached). Return with: bio sw <branch>\n", hc ? hc : "none"); }
+    if (exists(".bio/MERGE_HEAD")) puts("merge in progress: fix the conflicts, then run: bio save");
+    if (!n) puts("everything saved");
+    for (int i = 0; i < n; i++) printf("  %c  %s\n", c[i].c, c[i].p);
+    return 0;
+}
+static char *tmpwrite(const char *d, size_t n) {
+    const char *td = getenv("TMPDIR"); if (!td || !*td) td = "/tmp";   /* Termux/Android has no /tmp */
+    char *t = fmt("%s/bio_XXXXXX", td); int fd = mkstemp(t); if (fd < 0) die("cannot make temp file in %s (set TMPDIR)", td);
+    if (n && write(fd, d, n) != (ssize_t)n) die("temp write failed");
+    close(fd); return t;
+}
+static void fmtdate(long ts, char *out, size_t n) { time_t t = ts; strftime(out, n, "%Y-%m-%d %H:%M", localtime(&t)); }
+/* bio d            unsaved changes
+ * bio d <a>        version a  ->  your files now
+ * bio d <a> <b>    version a  ->  version b */
+static int cmd_diff(char **av, int ac) {
+    Man h = {0}, w = {0}; Chg *c; char t[65]; int wv = 0;
+    if (ac >= 1) { if (!resolve(av[0], t)) die("cannot find '%s'", av[0]); mload(t, &h); } else mload(head_commit(), &h);
+    if (ac >= 2) { if (!resolve(av[1], t)) die("cannot find '%s'", av[1]); mload(t, &w); wv = 1; } else scan_all(&w, 0);
+    int n = mdiff(&h, &w, &c);
+    if (!n) puts("no changes");
+    for (int i = 0; i < n; i++) {
+        Ent *e = mfind(&h, c[i].p), *x = mfind(&w, c[i].p);
+        if ((e && e->mode == 160000) || (x && x->mode == 160000)) { printf("submodule %s changed\n", c[i].p); continue; }
+        char *la = fmt("a/%s", c[i].p), *lb = fmt("b/%s", c[i].p), *qa = shq(la), *qb = shq(lb); char *old = NULL, *nw = NULL;
+        if (e) { size_t l; char *d = get(e->h, &l); old = tmpwrite(d, l); }
+        char *q = NULL;
+        if (wv) { if (x) { size_t l; char *d = get(x->h, &l); nw = tmpwrite(d, l); } q = nw ? shq(nw) : xs("/dev/null"); }
+        else q = shq(c[i].p);
+        char *qo = old ? shq(old) : xs("/dev/null");
+        if (c[i].c == 'A') run("diff -u --label /dev/null --label %s /dev/null %s", qb, q);
+        else if (c[i].c == 'D') run("diff -u --label %s --label /dev/null %s /dev/null", qa, qo);
+        else run("diff -u --label %s --label %s %s %s", qa, qb, qo, q);
+        if (old) unlink(old);
+        if (nw) unlink(nw);
+    }
+    return 0;
+}
+/* a path typed by the user (relative to the folder they are in) -> relative to the bio folder */
+static char *rel_to_root(const char *p) {
+    if (p[0] == '/') { size_t rl = strlen(root); if (!strncmp(p, root, rl) && p[rl] == '/') return xs(p + rl + 1); return xs(p); }
+    while (!strncmp(p, "./", 2)) p += 2;
+    size_t rl = strlen(root), ol = strlen(origcwd);
+    if (ol > rl && !strncmp(origcwd, root, rl) && origcwd[rl] == '/') return fmt("%s/%s", origcwd + rl + 1, p);
+    return xs(p);
+}
+static int cmd_show(char **a, int n) {
+    char t[65];
+    if (n) { if (!resolve(a[0], t)) die("cannot find '%s'", a[0]); }
+    else { char *hc = head_commit(); if (!hc) die("nothing saved yet"); strcpy(t, hc); }
+    Cm c; rcm(t, &c); char d[40]; fmtdate(c.ts, d, sizeof d);
+    char au[200]; snprintf(au, sizeof au, "%s", c.author ? c.author : ""); { char *gt = strrchr(au, '>'); if (gt) gt[1] = 0; }
+    printf("version %s\nby      %s\ndate    %s\n\n    %s\n\n", t, au, d, c.msg ? c.msg : "");
+    Man cur = {0}, par = {0}; Chg *ch; mload(t, &cur); if (c.np) mload(c.par[0], &par);
+    int k = mdiff(&par, &cur, &ch);
+    for (int i = 0; i < k; i++) printf("  %c  %s\n", ch[i].c, ch[i].p);
+    printf("%d file%s changed\n", k, k == 1 ? "" : "s"); return 0;
+}
+static int cmd_restore(char **a, int n) {
+    if (n < 2) die("usage: bio restore <version> <file>...   (get files back from an older version)");
+    char t[65]; if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
+    Man m = {0}; mload(t, &m); int bad = 0;
+    for (int i = 1; i < n; i++) {
+        char *p = rel_to_root(a[i]); size_t l = strlen(p); while (l > 1 && p[l - 1] == '/') p[--l] = 0; int hit = 0;
+        for (int k = 0; k < m.n; k++)
+            if (!strcmp(m.e[k].path, p) || (!strncmp(m.e[k].path, p, l) && m.e[k].path[l] == '/')) { write_ent(&m.e[k]); hit = 1; printf("restored %s\n", m.e[k].path); }
+        if (!hit) { fprintf(stderr, "bio: '%s' is not in version %.8s\n", a[i], t); bad = 1; }
+    }
+    if (!bad) puts("(these are now unsaved changes: bio save keeps them, bio undo drops them)");
+    return bad;
+}
+static int cmd_verify(void) {
+    DIR *D = opendir(".bio/obj"); if (!D) die("no objects folder"); long ok = 0, bad = 0; struct dirent *e;
+    while ((e = readdir(D))) {
+        if (strlen(e->d_name) != 2 || e->d_name[0] == '.') continue;
+        char *dp = fmt(".bio/obj/%s", e->d_name); DIR *E = opendir(dp);
+        if (E) { struct dirent *f;
+            while ((f = readdir(E))) {
+                if (f->d_name[0] == '.') continue;
+                char *fp = fmt("%s/%s", dp, f->d_name); size_t n; char *d = rd(fp, &n); char h[65];
+                if (d) { hashhex(d, n, h); char want[80]; snprintf(want, sizeof want, "%s%s", e->d_name, f->d_name);
+                    if (strcmp(h, want)) { printf("damaged: %s\n", want); bad++; } else ok++; free(d); }
+                else { printf("unreadable: %s\n", fp); bad++; }
+                free(fp);
+            }
+            closedir(E);
+        }
+        free(dp);
+    }
+    closedir(D);
+    load_refs();
+    for (int i = 0; i < nrefs; i++) { char p[200]; obj_path(refs[i].h, p); if (!exists(p)) { printf("branch '%s' points to a missing version\n", refs[i].name); bad++; } }
+    printf("%ld object%s checked, %ld problem%s\n", ok + bad, ok + bad == 1 ? "" : "s", bad, bad == 1 ? "" : "s"); return bad ? 1 : 0;
+}
+static int cmd_log(char **a, int n) {
+    int lim = 15; if (n && atoi(a[0]) > 0) lim = atoi(a[0]); if (n && !strcmp(a[0], "all")) lim = 1 << 30;
+    char *h = head_commit(); if (!h) { puts("nothing saved yet"); return 0; }
+    load_refs(); char *cb = cur_branch();
+    while (h && lim--) {
+        Cm c; rcm(h, &c); char d[32]; fmtdate(c.ts, d, sizeof d);
+        char nm[64] = ""; if (c.author) { snprintf(nm, sizeof nm, "%s", c.author); char *lt = strstr(nm, " <"); if (lt) *lt = 0; }
+        char *first = xs(c.msg); char *nl = strchr(first, '\n'); if (nl) *nl = 0;
+        Buf dec = {0};
+        for (int i = 0; i < nrefs; i++) if (!strcmp(refs[i].h, h)) { bs(&dec, dec.n ? ", " : " ("); bs(&dec, refs[i].name); if (cb && !strcmp(cb, refs[i].name)) bs(&dec, " *"); }
+        if (dec.n) bs(&dec, ")");
+        printf("%.8s  %s  %-12.12s  %s%s\n", h, d, nm, first, dec.d ? dec.d : "");
+        h = c.np ? xs(c.par[0]) : NULL;
+    }
+    return 0;
+}
+static int cmd_branch(char **a, int n) {
+    if (!n) { load_refs(); char *cb = cur_branch(); for (int i = 0; i < nrefs; i++) printf("%c %s\n", cb && !strcmp(cb, refs[i].name) ? '*' : ' ', refs[i].name); if (!nrefs) puts("no branches yet (save something first)"); return 0; }
+    if (!strcmp(a[0], "-d") && n > 1) {
+        char *cb = cur_branch(); if (cb && !strcmp(cb, a[1])) die("cannot delete the branch you are on");
+        if (!ref_get(a[1])) die("no branch '%s'", a[1]);
+        char *p = fmt(".bio/refs/%s", a[1]); unlink(p); free(p);
+        p = fmt(".git/refs/heads/%s", a[1]); unlink(p); printf("deleted branch %s\n", a[1]); return 0;
+    }
+    if (!valid_name(a[0])) die("bad branch name");
+    if (ref_get(a[0])) die("branch '%s' already exists", a[0]);
+    char *h = head_commit(); if (!h) die("save something first (bio save)");
+    ref_set(a[0], h); printf("created branch %s (switch with: bio sw %s)\n", a[0], a[0]); return 0;
+}
+static void to_commit(const char *h) { Man m = {0}; mload(h, &m); restore_tree(&m); }
+static int cmd_switch(char **a, int n) {
+    int create = 0; if (n && (!strcmp(a[0], "-c") || !strcmp(a[0], "-b"))) { create = 1; a++; n--; }
+    if (!n) die("usage: bio sw [-c] <branch|id>");
+    const char *name = a[0]; char *cb = cur_branch();
+    if (create) {
+        if (!valid_name(name)) die("bad branch name");
+        if (ref_get(name)) die("branch '%s' already exists", name);
+        char *h = head_commit(); if (!h) die("save something first (bio save)");
+        ref_set(name, h); set_head_branch(name); printf("on new branch %s\n", name); return 0;
+    }
+    char t[65];
+    if (!resolve(name, t) && have_git() && isdir(".git") && valid_name(name)) {
+        /* branch that exists only on a server: make a local copy, like git does */
+        char *q = shq(name);
+        char *o = cap(NULL, "git for-each-ref --format='%%(objectname)' \"refs/remotes/*/\"%s 2>/dev/null", q);
+        char *nl = strchr(o, '\n'); if (nl) *nl = 0;
+        char b[65];
+        if (is_sha1(o) && import_rev(o) && map_get("g2b", o, b)) { ref_set(name, b); printf("created local branch %s from the server\n", name); }
+    }
+    if (!resolve(name, t)) die("no branch or version called '%s'", name);
+    if (cb && !strcmp(cb, name)) { puts("already there"); return 0; }
+    if (save_impl("autosave before switching", 1)) puts("(unsaved changes were saved first)");
+    to_commit(t);
+    char *r = ref_get(name);
+    if (r) { set_head_branch(name); printf("on %s\n", name); } else { set_head_commit(t); printf("viewing %.8s (detached)\n", t); }
+    return 0;
+}
+static int cmd_back(char **a, int n) {
+    char *h = head_commit(); if (!h) die("nothing saved yet");
+    char t[65]; strcpy(t, h);
+    if (!n || (strlen(a[0]) <= 4 && atoi(a[0]) > 0 && !ref_get(a[0]))) {
+        int k = n ? atoi(a[0]) : 1;
+        while (k--) { Cm c; rcm(t, &c); if (!c.np) die("no older version"); strcpy(t, c.par[0]); }
+    } else if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
+    if (save_impl("autosave before going back", 1)) puts("(unsaved changes were saved first)");
+    to_commit(t); set_head_commit(t);
+    printf("now viewing %.8s. Return with: bio sw <branch>\n", t); return 0;
+}
+/* .bio/UNDO is a stack: one version id per line, newest last (keeps the last 20) */
+static void undo_push(const char *id) {
+    char *old = rd(".bio/UNDO", NULL); Buf b = {0}; int k = 0, keep = 19;
+    if (old) { int lines = 0; for (char *p = old; *p; p++) if (*p == '\n') lines++; int skip = lines > keep ? lines - keep : 0;
+        for (char *l = old; *l; ) { char *e = strchr(l, '\n'); if (!e) break; if (k++ >= skip) bp(&b, l, e - l + 1); l = e + 1; } }
+    bs(&b, id); bs(&b, "\n"); wr(".bio/UNDO", b.d, b.n, 0644);
+}
+static char *undo_peek(void) {
+    char *d = rd(".bio/UNDO", NULL); if (!d) return NULL; trim(d); if (!*d) return NULL;
+    char *l = strrchr(d, '\n'); return l ? l + 1 : d;
+}
+static void undo_drop(void) {
+    size_t n; char *d = rd(".bio/UNDO", &n); if (!d) return; while (n && d[n-1] == '\n') d[--n] = 0;
+    char *l = strrchr(d, '\n'); if (l) { l[1] = 0; wr(".bio/UNDO", d, strlen(d), 0644); } else unlink(".bio/UNDO");
+}
+static int cmd_undo(char **a, int n) {
+    Man h = {0}, w = {0}; Chg *c; char *hc = head_commit(); mload(hc, &h); scan_all(&w, 1);
+    int nc = mdiff(&h, &w, &c);
+    if (!nc && !exists(".bio/MERGE_HEAD")) { puts("nothing to undo"); return 0; }
+    Buf tb = {0}; mser(&w, &tb); char t[65], out[65]; put(tb.d, tb.n, t);
+    char *par[1] = {hc}; mkcommit(t, par, hc ? 1 : 0, "undo backup", out); undo_push(out);
+    if (!n) { restore_tree(&h); unlink(".bio/MERGE_HEAD"); }
+    else for (int i = 0; i < n; i++) {
+        size_t l = strlen(a[i]); while (l > 1 && a[i][l-1] == '/') a[i][--l] = 0; int hit = 0;
+        for (int k = 0; k < h.n; k++) if (!strcmp(h.e[k].path, a[i]) || (!strncmp(h.e[k].path, a[i], l) && h.e[k].path[l] == '/')) { write_ent(&h.e[k]); hit = 1; }
+        if (!hit) { Man one = {0}; for (int k = 0; k < w.n; k++) if (strcmp(w.e[k].path, a[i])) madd(&one, w.e[k].path, w.e[k].mode, w.e[k].h); (void)one; unlink(a[i]); rmpar(a[i]); }
+    }
+    puts("undone. Changed your mind?  bio redo"); return 0;
+}
+static int cmd_redo(void) {
+    char *u = undo_peek(); if (!u) die("nothing to redo");
+    if (is_dirty()) die("you have unsaved changes: save them or undo first");
+    to_commit(u); undo_drop(); puts("restored what undo threw away"); return 0;
+}
+
+static int sameent(Ent *a, Ent *b) { if (!a || !b) return !a && !b; return !strcmp(a->h, b->h) && a->mode == b->mode; }
+static int pcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int cmd_merge(char **a, int n) {
+    if (!n) die("usage: bio merge <branch>");
+    char th[65]; if (!resolve(a[0], th)) die("no branch '%s'", a[0]);
+    if (exists(".bio/MERGE_HEAD")) die("finish the current merge first (bio save) or cancel it (bio undo)");
+    if (!head_commit()) die("nothing saved yet");
+    if (save_impl("autosave before merge", 1)) puts("(unsaved changes were saved first)");
+    char *oh = head_commit();
+    if (!strcmp(oh, th)) { puts("already up to date"); return 0; }
+    char *base = merge_base(oh, th);
+    if (base && !strcmp(base, th)) { puts("already up to date"); return 0; }
+    if (base && !strcmp(base, oh)) { to_commit(th); advance(th); printf("fast-forwarded to %.8s\n", th); return 0; }
+    Man o = {0}, t = {0}, b = {0}; mload(oh, &o); mload(th, &t); if (base) mload(base, &b);
+    int tot = o.n + t.n + b.n, np = 0; char **names = xm((tot + 1) * sizeof(char *));
+    for (int i = 0; i < o.n; i++) names[np++] = o.e[i].path;
+    for (int i = 0; i < t.n; i++) names[np++] = t.e[i].path;
+    for (int i = 0; i < b.n; i++) names[np++] = b.e[i].path;
+    qsort(names, np, sizeof(char *), pcmp);
+    int conflicts = 0; Buf list = {0};
+    for (int i = 0; i < np; i++) {
+        if (i && !strcmp(names[i], names[i-1])) continue;
+        const char *p = names[i]; Ent *eo = mfind(&o, p), *et = mfind(&t, p), *eb = mfind(&b, p);
+        if (sameent(eo, et)) continue;
+        if (sameent(eo, eb)) { if (et) write_ent(et); else { unlink(p); rmpar(p); } continue; }
+        if (sameent(et, eb)) continue;
+        if ((eo && eo->mode == 160000) || (et && et->mode == 160000)) { conflicts++; bf(&list, "  %s (submodule; kept yours)\n", p); continue; }
+        if (!eo && et) { write_ent(et); conflicts++; bf(&list, "  %s (deleted here, changed there; kept their version)\n", p); continue; }
+        if (eo && !et) { conflicts++; bf(&list, "  %s (changed here, deleted there; kept yours)\n", p); continue; }
+        size_t lo, lt, lb = 0; char *od = get(eo->h, &lo), *td = get(et->h, &lt), *bd = eb ? get(eb->h, &lb) : xs("");
+        if (memchr(od, 0, lo) || memchr(td, 0, lt)) { conflicts++; bf(&list, "  %s (binary; kept yours)\n", p); continue; }
+        int ok = 0;
+        if (have_git()) {
+            char *fo = tmpwrite(od, lo), *ft = tmpwrite(td, lt), *fb = tmpwrite(bd, lb);
+            size_t ml; char *mg = cap(&ml, "git merge-file -p -L yours -L base -L theirs %s %s %s 2>/dev/null", fo, fb, ft);
+            if (cap_rc >= 0 && cap_rc < 128) { wr(p, mg, ml, eo->mode == 100755 ? 0755 : 0644); ok = 1; if (cap_rc > 0) { conflicts++; bf(&list, "  %s\n", p); } }
+            unlink(fo); unlink(ft); unlink(fb);
+        }
+        if (!ok) {
+            Buf m = {0}; bs(&m, "<<<<<<< yours\n"); bp(&m, od, lo); if (lo && od[lo-1] != '\n') bs(&m, "\n");
+            bs(&m, "=======\n"); bp(&m, td, lt); if (lt && td[lt-1] != '\n') bs(&m, "\n"); bs(&m, ">>>>>>> theirs\n");
+            wr(p, m.d, m.n, 0644); conflicts++; bf(&list, "  %s\n", p);
+        }
+    }
+    if (conflicts) {
+        wrs(".bio/MERGE_HEAD", th); char *s = fmt("%s\n", th); wrs(".bio/MERGE_HEAD", s);
+        printf("merge needs your help in %d file%s:\n%s", conflicts, conflicts == 1 ? "" : "s", list.d);
+        puts("fix them, then run: bio save     (or give up: bio undo)"); return 1;
+    }
+    Man w = {0}; scan_all(&w, 1); Buf tb = {0}; mser(&w, &tb); char tt[65], out[65]; put(tb.d, tb.n, tt);
+    char *par[2] = {oh, th}; char *msg = fmt("merge %s", a[0]); mkcommit(tt, par, 2, msg, out); advance(out);
+    printf("merged %s (%.8s)\n", a[0], out); return 0;
+}
+
+static int cmd_who(char **a, int n) {
+    if (n < 2) { printf("you are: %s\n(set with: bio who <name> <email>)\n", ident()); return 0; }
+    const char *h = home_dir(); char *name = join(a, n - 1), *p = fmt("%s/.bioconfig", h ? h : ".");
+    char *s = fmt("%s\n%s\n", name, a[n-1]); wrs(p, s); printf("ok: %s <%s>\n", name, a[n-1]); return 0;
+}
+
+/* ---- remotes ---- */
+static char *first_remote(void) {
+    char *r = cap(NULL, "git remote 2>/dev/null"); char *nl = strchr(r, '\n'); if (nl) *nl = 0;
+    return *r ? r : NULL;
+}
+static int cmd_link(char **a, int n) {
+    if (!n) die("usage: bio link <server-url>");
+    if (!have_git()) die("git is needed to talk to servers");
+    sync_export();
+    char *u = shq(a[0]);
+    if (run("git remote get-url origin >/dev/null 2>&1") == 0) run("git remote set-url origin %s", u); else run("git remote add origin %s", u);
+    printf("linked to %s\nNow: bio push\n", a[0]); return 0;
+}
+static int cmd_push(char **a, int n) {
+    if (!have_git()) die("git is needed to talk to servers");
+    if (save_impl("autosave before push", 1)) puts("(unsaved changes were saved first)");
+    sync_export();
+    char *rem = first_remote(); if (!rem) die("no server linked yet. Use:  bio link <url>");
+    char *br = cur_branch(); if (!br) die("you are not on a branch");
+    Buf cmd = {0};
+    if (n) { bs(&cmd, "git push"); for (int i = 0; i < n; i++) { char *q = shq(a[i]); bf(&cmd, " %s", q); } }
+    else if (run("git rev-parse --abbrev-ref --symbolic-full-name @{u} >/dev/null 2>&1") == 0) bs(&cmd, "git push");
+    else { char *r = shq(rem), *b = shq(br); bf(&cmd, "git push -u %s %s", r, b); }
+    return run("%s", cmd.d);
+}
+static int cmd_pull(char **a, int n) {
+    if (!have_git()) die("git is needed to talk to servers");
+    if (save_impl("autosave before pull", 1)) puts("(unsaved changes were saved first)");
+    sync_export();
+    Buf cmd = {0}; bs(&cmd, "git pull --no-rebase --no-edit");
+    for (int i = 0; i < n; i++) { char *q = shq(a[i]); bf(&cmd, " %s", q); }
+    int rc = run("%s", cmd.d); sync_import();
+    if (rc) puts("if git reported conflicts: fix the files, then run  bio save");
+    return rc;
+}
+
+/* ---- clone ---- */
+static int ends(const char *s, const char *e) { size_t a = strlen(s), b = strlen(e); return a >= b && !strcasecmp(s + a - b, e); }
+static int cmd_clone(char **a, int n) {
+    if (!n) die("usage: bio clone <git url | .zip/.tar.gz url | video url | folder> [name]");
+    const char *url = a[0]; char *dest;
+    if (n > 1) dest = xs(a[1]);
+    else {
+        char *u = xs(url); size_t l = strlen(u); while (l > 1 && u[l-1] == '/') u[--l] = 0;
+        char *s = strrchr(u, '/'); if (!s) s = strrchr(u, ':'); char *b = s ? s + 1 : u; b = xs(b);
+        char *q = strchr(b, '?'); if (q) *q = 0;
+        const char *sx[] = {".git", ".zip", ".tar.gz", ".tgz"};
+        for (int i = 0; i < 4; i++) if (ends(b, sx[i])) b[strlen(b) - strlen(sx[i])] = 0;
+        dest = *b ? b : xs("bio-clone");
+    }
+    if (exists(dest)) die("'%s' already exists", dest);
+    int video = strstr(url, "youtube.com") || strstr(url, "youtu.be") || strstr(url, "vimeo.com") || strstr(url, "tiktok.com") ||
+                strstr(url, "twitter.com") || strstr(url, "x.com/") || ends(url, ".mp4") || ends(url, ".mkv") || ends(url, ".webm") || ends(url, ".mov");
+    int web = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
+    char *uq = shq(url), *dq = shq(dest); int rc = 0;
+    if (video) {
+        const char *tool = run("command -v yt-dlp >/dev/null 2>&1") == 0 ? "yt-dlp" : run("command -v youtube-dl >/dev/null 2>&1") == 0 ? "youtube-dl" : NULL;
+        if (!tool) die("video download needs yt-dlp:  pip install yt-dlp");
+        mkdir(dest, 0777);
+        char *tpl = fmt("%s/%%(title)s.%%(ext)s", dest), *tq = shq(tpl);
+        rc = run("%s -o %s %s", tool, tq, uq);
+    } else if (ends(url, ".zip") || ends(url, ".tar.gz") || ends(url, ".tgz")) {
+        char *tmp = tmpwrite("", 0), *tq = shq(tmp);
+        if (web) rc = run("curl -fL --progress-bar -o %s %s || wget -O %s %s", tq, uq, tq, uq); else rc = run("cp %s %s", uq, tq);
+        if (!rc) { mkdir(dest, 0777); rc = ends(url, ".zip") ? run("unzip -q -o %s -d %s", tq, dq) : run("tar xzf %s -C %s", tq, dq); }
+        unlink(tmp);
+    } else if (isdir(url) && !isdir(fmt("%s/.git", url)) && !(exists(fmt("%s/HEAD", url)) && isdir(fmt("%s/objects", url)))) rc = run("cp -a %s %s", uq, dq);
+    else { if (!have_git()) die("git is needed to clone git repositories"); rc = run("git clone %s %s", uq, dq); }
+    if (rc) die("download failed");
+    if (chdir(dest)) die("cannot enter %s", dest);
+    if (!isdir(".bio")) { make_dirs(); }
+    if (!getcwd(root, sizeof root)) die("cannot read folder");
+    load_ignore(); sync_import();
+    if (!head_commit()) save_impl(fmt("first snapshot of %s", url), 1);
+    sync_export();
+    char *h = head_commit(); printf("cloned into %s (%.8s)\n", dest, h ? h : "-"); return 0;
+}
+
+static int cmd_sync(char **a, int n) {
+    if (n && !strcmp(a[0], "off")) { wrs(".bio/nosync", "1\n"); puts("git mirror off"); return 0; }
+    if (n && !strcmp(a[0], "on")) { unlink(".bio/nosync"); sync_import(); sync_export(); puts("git mirror on"); return 0; }
+    sync_import(); sync_export(); puts(exists(".bio/nosync") ? "git mirror is off (bio sync on)" : "bio and .git are in sync"); return 0;
+}
+static int cmd_grep(char **a, int n) {
+    if (!n) die("usage: bio grep <text>");
+    if (chdir(origcwd)) die("cannot go back to your folder");
+    Buf b = {0}; bs(&b, "grep -rn --exclude-dir=.bio --exclude-dir=.git --");
+    for (int i = 0; i < n; i++) { char *q = shq(a[i]); bf(&b, " %s", q); }
+    if (n == 1) bs(&b, " .");
+    return run("%s", b.d);
+}
+
+static void help(void) {
+    puts("bio " VERSION " - simple version control that also speaks git\n\n"
+"START\n"
+"  bio make                 start a bio folder here\n"
+"  bio clone <url> [name]   download a git repo, .zip/.tar.gz, video link or folder\n"
+"  bio who <name> <email>   say who you are\n\n"
+"EVERYDAY\n"
+"  bio save [message]       save everything (everything is tracked automatically)\n"
+"  bio s                    what changed?\n"
+"  bio d [a] [b]            show the changes (or between version a and b / a and now)\n"
+"  bio show [id]            what one version changed\n"
+"  bio restore <id> <file>  get a file back from an older version\n"
+"  bio verify               check that nothing in .bio is damaged\n"
+"  bio l [n|all]            history\n\n"
+"UNDO\n"
+"  bio undo [files]         throw away unsaved changes (bio redo brings them back)\n"
+"  bio back [n|id]          go look at an older version (bio sw <branch> to return)\n\n"
+"BRANCHES\n"
+"  bio br [name]            list branches / make one      (bio br -d name = delete)\n"
+"  bio sw [-c] <name|id>    switch branch (-c makes a new one)\n"
+"  bio merge <branch>       bring another branch in\n\n"
+"SERVERS (GitHub, GitLab, any git server, ssh, folders)\n"
+"  bio link <url>           connect a server\n"
+"  bio push                 upload          bio pull   download\n\n"
+"OTHER\n"
+"  bio grep <text>          search files\n"
+"  bio sync [on|off]        the .git mirror next to .bio (on by default)\n"
+"PLUGINS (your own commands, written in C)\n"
+"  bio config extensions <folder>   choose where plugins live (default: <home>/extensions)\n"
+"  bio plugin new <name>    make <name>.c there from a template (works in every bio folder)\n"
+"  bio <name> [args]        run it          bio plugin list | build | rm <name> | path\n\n"
+"SAFETY\n"
+"  bio save refuses files that look like secrets (keys, .env, tokens); override: bio save -f\n"
+"  bio save runs your git hooks (pre-commit, commit-msg, post-commit); skip: bio save -n\n\n"
+"  anything else            goes straight to git:  bio rebase, bio stash, bio tag, bio blame ...");
+}
+
+int main(int argc, char **argv) {
+    if (!getcwd(origcwd, sizeof origcwd)) strcpy(origcwd, ".");
+    if (argc < 2) { help(); return 0; }
+    const char *c = argv[1]; char **a = argv + 2; int n = argc - 2;
+    if (!strcmp(c, "help") || !strcmp(c, "-h") || !strcmp(c, "--help")) { help(); return 0; }
+    if (!strcmp(c, "version") || !strcmp(c, "--version")) { puts("bio " VERSION); return 0; }
+    if (!strcmp(c, "who")) return cmd_who(a, n);
+    if (!strcmp(c, "config")) return cmd_config(a, n);
+    if (!strcmp(c, "make") || !strcmp(c, "init")) return cmd_make();
+    if (!strcmp(c, "clone")) return cmd_clone(a, n);
+    require_repo(); lock_take(); load_ignore(); sync_import();
+    int rc = 0;
+    if (!strcmp(c, "save") || !strcmp(c, "commit") || !strcmp(c, "c")) rc = cmd_save(a, n);
+    else if (!strcmp(c, "s") || !strcmp(c, "status") || !strcmp(c, "st")) { cmd_status(); return 0; }
+    else if (!strcmp(c, "d") || !strcmp(c, "diff")) { cmd_diff(a, n); return 0; }
+    else if (!strcmp(c, "show")) { cmd_show(a, n); return 0; }
+    else if (!strcmp(c, "restore")) rc = cmd_restore(a, n);
+    else if (!strcmp(c, "verify")) return cmd_verify();
+    else if (!strcmp(c, "l") || !strcmp(c, "log")) { cmd_log(a, n); return 0; }
+    else if (!strcmp(c, "br") || !strcmp(c, "branch")) rc = cmd_branch(a, n);
+    else if (!strcmp(c, "sw") || !strcmp(c, "switch") || !strcmp(c, "checkout") || !strcmp(c, "co")) rc = cmd_switch(a, n);
+    else if (!strcmp(c, "back")) rc = cmd_back(a, n);
+    else if (!strcmp(c, "undo")) rc = cmd_undo(a, n);
+    else if (!strcmp(c, "redo")) rc = cmd_redo();
+    else if (!strcmp(c, "merge")) rc = cmd_merge(a, n);
+    else if (!strcmp(c, "link")) rc = cmd_link(a, n);
+    else if (!strcmp(c, "push")) rc = cmd_push(a, n);
+    else if (!strcmp(c, "pull")) rc = cmd_pull(a, n);
+    else if (!strcmp(c, "sync")) return cmd_sync(a, n);
+    else if (!strcmp(c, "plugin") || !strcmp(c, "plugins")) return cmd_plugin(a, n);
+    else if (plug_exists(c)) return plug_run(c, n, a);
+    else if (!strcmp(c, "grep")) return cmd_grep(a, n);
+    else {
+        if (!isdir(".git") || !have_git()) die("unknown command '%s' (see: bio help)", c);
+        sync_export();
+        if (chdir(origcwd)) die("cannot go back to your folder");
+        Buf b = {0}; bs(&b, "git");
+        for (int i = 1; i < argc; i++) { char *q = shq(argv[i]); bf(&b, " %s", q); }
+        rc = run("%s", b.d);
+        if (chdir(root)) die("cannot enter %s", root);
+        sync_import(); return rc;
+    }
+    sync_export();
+    return rc;
+}

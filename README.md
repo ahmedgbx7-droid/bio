@@ -1,0 +1,70 @@
+# bio
+
+A small version-control tool in **one C file** that also speaks git.
+
+bio keeps its own store (`.bio/`) with SHA-256 snapshots and short commands, and a built-in bridge keeps a normal `.git` next to it, so GitHub, GitLab or any git server works as usual.
+
+- Everything is tracked automatically: no `add`, no staging area.
+- Safety first: `bio save` refuses files that look like secrets (keys, `.env`, tokens).
+- Plugins are single `.c` files that bio compiles for you.
+- Works on Linux and Termux/Android. No dependencies beyond a C compiler and `git`.
+
+## Build
+
+```sh
+git clone https://github.com/ahmedgbx7-droid/bio
+cd bio
+make
+```
+
+or directly: `cc -O2 -o bio bio.c -ldl`. Put the `bio` binary somewhere on your `PATH`.
+
+## Quick start
+
+```sh
+bio make                  # start a bio folder here
+bio who "Your Name" you@example.com
+bio save "first version"  # save everything
+bio s                     # what changed?
+bio l                     # history
+```
+
+## Commands
+
+| Group | Command | What it does |
+|---|---|---|
+| Start | `bio make` | start a bio folder here |
+| | `bio clone <url> [name]` | download a git repo, .zip/.tar.gz or folder |
+| | `bio who <name> <email>` | say who you are |
+| Everyday | `bio save [message]` | save everything (`-f` overrides the secret check, `-n` skips git hooks) |
+| | `bio s` | what changed? |
+| | `bio d [a] [b]` | show the changes |
+| | `bio show [id]` | what one version changed |
+| | `bio restore <id> <file>` | get a file back from an older version |
+| | `bio verify` | check that nothing in `.bio` is damaged |
+| | `bio l [n\|all]` | history |
+| Undo | `bio undo [files]` / `bio redo` | throw away unsaved changes / bring them back |
+| | `bio back [n\|id]` | look at an older version |
+| Branches | `bio br [name]`, `bio sw [-c] <name\|id>`, `bio merge <branch>` | list/make, switch, merge |
+| Servers | `bio link <url>`, `bio push`, `bio pull` | connect and sync with any git server |
+| Other | `bio grep <text>`, `bio sync [on\|off]` | search; the `.git` mirror |
+
+Anything else is passed straight to git (`bio rebase`, `bio stash`, `bio tag`, `bio blame`, ...). Run `bio help` for the full list.
+
+## Plugins
+
+A plugin is one `.c` file in your extensions folder (default `~/extensions`, change it with `bio config extensions <folder>`). bio compiles it the first time and whenever you edit it.
+
+```sh
+bio plugin new hello     # create hello.c from a template
+bio hello                # run it
+bio plugin list | build | rm <name> | path
+```
+
+Plugins can also hook into saving (`bio_before_save` can cancel a save, `bio_after_save` runs afterwards). See [`bio_plugin.h`](bio_plugin.h) for the API and [`examples/guard.c`](examples/guard.c) for a real plugin that blocks saves containing conflict markers, `NOCOMMIT` or leftover debug code.
+
+Plugins live outside the repository, so a repository can never ship code that runs on your machine.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
