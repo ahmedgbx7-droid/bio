@@ -19,6 +19,9 @@
 #include <stddef.h>
 #define BIO_API_VERSION 1
 
+/* every plugin exports its API version, so bio can refuse a plugin built for a newer bio */
+const int bio_plugin_api = BIO_API_VERSION;
+
 typedef struct bio_api {
     int         version;                       /* BIO_API_VERSION */
     const char *root;                          /* the repository folder (also the current folder while you run) */

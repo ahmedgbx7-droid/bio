@@ -27,9 +27,11 @@
 #include <fcntl.h>
 
 #define VERSION "0.2"
+#define PF(a, b) __attribute__((format(printf, a, b)))
+#define BIG_FILE (4u << 20)   /* files bigger than this are streamed, never loaded whole */
 
 /* ================= utils ================= */
-static void die(const char *f, ...) {
+PF(1, 2) static void die(const char *f, ...) {
     va_list a; va_start(a, f);
     fprintf(stderr, "bio: "); vfprintf(stderr, f, a); fputc('\n', stderr);
     va_end(a); exit(1);
@@ -39,7 +41,7 @@ static void die(const char *f, ...) {
 static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("out of memory"); return p; }
 static void *xr(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) die("out of memory"); return p; }
 static char *xs(const char *s) { size_t n = strlen(s); char *p = xm(n + 1); memcpy(p, s, n + 1); return p; }
-static char *fmt(const char *f, ...) {
+PF(1, 2) static char *fmt(const char *f, ...) {
     va_list a; va_start(a, f); char *p = NULL;
     if (vasprintf(&p, f, a) < 0) die("out of memory");
     va_end(a); return p;
@@ -52,7 +54,7 @@ static void bp(Buf *b, const void *p, size_t n) {
     b->n += n; b->d[b->n] = 0;
 }
 static void bs(Buf *b, const char *s) { bp(b, s, strlen(s)); }
-static void bf(Buf *b, const char *f, ...) {
+PF(2, 3) static void bf(Buf *b, const char *f, ...) {
     va_list a; va_start(a, f); char *p = NULL;
     if (vasprintf(&p, f, a) < 0) die("out of memory");
     va_end(a); bs(b, p); free(p);
@@ -95,6 +97,21 @@ static void wr(const char *path, const void *d, size_t n, int mode) {
     free(tmp);
 }
 static void wrs(const char *path, const char *s) { wr(path, s, strlen(s), 0644); }
+/* same as wr(), but the data comes from another file and is copied in chunks (big files never sit in memory) */
+static void copy_atomic(const char *src, const char *path, int mode) {
+    mkpar(path);
+    const char *sl = strrchr(path, '/');
+    char *tmp = sl ? fmt("%.*s/.bio-tmp-%ld-%s", (int)(sl - path), path, (long)getpid(), sl + 1) : fmt(".bio-tmp-%ld-%s", (long)getpid(), path);
+    FILE *f = fopen(src, "rb"), *o = fopen(tmp, "wb"); if (!f || !o) die("cannot write %s", path);
+    static char cbuf[65536]; size_t n;
+    while ((n = fread(cbuf, 1, sizeof cbuf, f)) > 0)
+        if (fwrite(cbuf, 1, n, o) != n) { fclose(f); fclose(o); unlink(tmp); die("write failed for %s (disk full?)", path); }
+    fclose(f);
+    if (fclose(o) != 0) { unlink(tmp); die("write failed for %s (disk full?)", path); }
+    chmod(tmp, mode);
+    if (rename(tmp, path) != 0) { unlink(tmp); die("cannot write %s", path); }
+    free(tmp);
+}
 static char *readline(const char *path) {
     size_t n; char *d = rd(path, &n); if (!d) return NULL;
     while (n && (d[n - 1] == '\n' || d[n - 1] == '\r')) d[--n] = 0;
@@ -174,6 +191,25 @@ static void sha1(const void *d, size_t n, uint8_t o[20]) {
     s1blk(h, t); if (tl == 128) s1blk(h, t + 64);
     for (int k = 0; k < 5; k++) { o[4*k] = h[k] >> 24; o[4*k+1] = h[k] >> 16; o[4*k+2] = h[k] >> 8; o[4*k+3] = h[k]; }
 }
+typedef struct { uint32_t h[5]; uint8_t b[64]; size_t bl; uint64_t n; } S1;
+static void s1_init(S1 *s) { static const uint32_t i0[5] = {0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0}; memcpy(s->h, i0, sizeof i0); s->bl = 0; s->n = 0; }
+static void s1_add(S1 *s, const void *d, size_t n) {
+    const uint8_t *p = d; s->n += n;
+    if (s->bl) {
+        size_t t = 64 - s->bl; if (t > n) t = n;
+        memcpy(s->b + s->bl, p, t); s->bl += t; p += t; n -= t;
+        if (s->bl == 64) { s1blk(s->h, s->b); s->bl = 0; }
+    }
+    for (; n >= 64; p += 64, n -= 64) s1blk(s->h, p);
+    if (n) { memcpy(s->b, p, n); s->bl = n; }
+}
+static void s1_end(S1 *s, uint8_t o[20]) {
+    uint8_t t[128] = {0}; size_t r = s->bl; memcpy(t, s->b, r);
+    t[r] = 0x80; size_t tl = r < 56 ? 64 : 128; uint64_t bits = s->n * 8;
+    for (int k = 0; k < 8; k++) t[tl - 1 - k] = bits >> (8 * k);
+    s1blk(s->h, t); if (tl == 128) s1blk(s->h, t + 64);
+    for (int k = 0; k < 5; k++) { o[4*k] = s->h[k] >> 24; o[4*k+1] = s->h[k] >> 16; o[4*k+2] = s->h[k] >> 8; o[4*k+3] = s->h[k]; }
+}
 static void tohex(const uint8_t *o, int n, char *out) {
     static const char *x = "0123456789abcdef";
     for (int i = 0; i < n; i++) { out[2*i] = x[o[i] >> 4]; out[2*i+1] = x[o[i] & 15]; }
@@ -182,12 +218,35 @@ static void tohex(const uint8_t *o, int n, char *out) {
 static int hexval(int c) { return isdigit(c) ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
 static void hex2raw(const char *h, uint8_t *o, int n) { for (int i = 0; i < n; i++) o[i] = hexval(h[2*i]) * 16 + hexval(h[2*i+1]); }
 static void hashhex(const void *d, size_t n, char h[65]) { uint8_t o[32]; sha256(d, n, o); tohex(o, 32, h); }
+typedef struct { uint32_t h[8]; uint8_t b[64]; size_t bl; uint64_t n; } S256;
+static void s256_init(S256 *s) {
+    static const uint32_t i0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    memcpy(s->h, i0, sizeof i0); s->bl = 0; s->n = 0;
+}
+static void s256_add(S256 *s, const void *d, size_t n) {
+    const uint8_t *p = d; s->n += n;
+    if (s->bl) {
+        size_t t = 64 - s->bl; if (t > n) t = n;
+        memcpy(s->b + s->bl, p, t); s->bl += t; p += t; n -= t;
+        if (s->bl == 64) { s256blk(s->h, s->b); s->bl = 0; }
+    }
+    for (; n >= 64; p += 64, n -= 64) s256blk(s->h, p);
+    if (n) { memcpy(s->b, p, n); s->bl = n; }
+}
+static void s256_end(S256 *s, char hex[65]) {
+    uint8_t t[128] = {0}, o[32]; size_t r = s->bl; memcpy(t, s->b, r);
+    t[r] = 0x80; size_t tl = r < 56 ? 64 : 128; uint64_t bits = s->n * 8;
+    for (int k = 0; k < 8; k++) t[tl - 1 - k] = bits >> (8 * k);
+    s256blk(s->h, t); if (tl == 128) s256blk(s->h, t + 64);
+    for (int k = 0; k < 8; k++) { o[4*k] = s->h[k] >> 24; o[4*k+1] = s->h[k] >> 16; o[4*k+2] = s->h[k] >> 8; o[4*k+3] = s->h[k]; }
+    tohex(o, 32, hex);
+}
 
 /* ================= processes ================= */
 static char origcwd[PATH_MAX], root[PATH_MAX];
 static int cap_rc;
 static int have_git(void) { static int g = -1; if (g < 0) g = system("git --version >/dev/null 2>&1") == 0; return g; }
-static char *cap(size_t *len, const char *f, ...) {
+PF(2, 3) static char *cap(size_t *len, const char *f, ...) {
     va_list a; va_start(a, f); char *cmd = NULL;
     if (vasprintf(&cmd, f, a) < 0) die("out of memory");
     va_end(a);
@@ -202,7 +261,7 @@ static char *cap(size_t *len, const char *f, ...) {
     if (len) *len = b.n;
     return b.d;
 }
-static int run(const char *f, ...) {
+PF(1, 2) static int run(const char *f, ...) {
     va_list a; va_start(a, f); char *cmd = NULL;
     if (vasprintf(&cmd, f, a) < 0) die("out of memory");
     va_end(a);
@@ -221,6 +280,30 @@ static char *get(const char *h, size_t *n) {
     char p[200]; obj_path(h, p); char *d = rd(p, n);
     if (!d) die("missing object %s (damaged repository?)", h);
     return d;
+}
+/* hash a file without loading it; with store=1 it is also saved as an object in the same pass. returns 0 when it cannot be read */
+static int put_stream(const char *path, int store, char h[65]) {
+    FILE *f = fopen(path, "rb"); if (!f) return 0;
+    S256 s; s256_init(&s); char tmp[64] = ""; FILE *o = NULL;
+    if (store) {
+        snprintf(tmp, sizeof tmp, ".bio/obj/.tmp-%ld", (long)getpid());
+        o = fopen(tmp, "wb"); if (!o) { fclose(f); die("cannot write %s", tmp); }
+    }
+    static char sbuf[65536]; size_t n;
+    while ((n = fread(sbuf, 1, sizeof sbuf, f)) > 0) {
+        s256_add(&s, sbuf, n);
+        if (o && fwrite(sbuf, 1, n, o) != n) { fclose(o); fclose(f); unlink(tmp); die("write failed (disk full?)"); }
+    }
+    int bad = ferror(f); fclose(f); s256_end(&s, h);
+    if (o) {
+        if (fflush(o) != 0 || fsync(fileno(o)) != 0) bad = 1;
+        fclose(o);
+        if (bad) { unlink(tmp); return 0; }
+        char p[200]; obj_path(h, p);
+        if (exists(p)) unlink(tmp);
+        else { mkpar(p); chmod(tmp, 0444); if (rename(tmp, p) != 0) { unlink(tmp); die("cannot write %s", p); } }
+    }
+    return !bad;
 }
 static int map_get(const char *dir, const char *k, char *out) {
     char *p = fmt(".bio/map/%s/%s", dir, k); char *r = readline(p); free(p);
@@ -258,7 +341,21 @@ static int shas(Set *s, const char *k) {
 typedef struct { char *path; int mode; char h[65]; } Ent;
 typedef struct { Ent *e; int n, c; } Man;
 typedef struct { char c; char *p; } Chg;
+/* a path that comes from a repository must stay inside the folder and away from bio's and git's own data */
+static int safe_rel(const char *p) {
+    if (!*p || p[0] == '/') return 0;
+    for (const char *s = p; ; ) {
+        const char *e = strchr(s, '/'); size_t l = e ? (size_t)(e - s) : strlen(s);
+        if (!l || (l == 1 && s[0] == '.') || (l == 2 && s[0] == '.' && s[1] == '.')) return 0;
+        if (l == 4 && (!strncasecmp(s, ".bio", 4) || !strncasecmp(s, ".git", 4))) return 0;
+        if (!e) break;
+        s = e + 1;
+    }
+    return 1;
+}
+static int unsafe_seen;
 static void madd(Man *m, const char *path, int mode, const char *h) {
+    if (!safe_rel(path)) { if (unsafe_seen++ < 5) fprintf(stderr, "bio: ignoring unsafe path '%s' (it points into .bio/.git or uses '..')\n", path); return; }
     if (m->n == m->c) { m->c = m->c ? m->c * 2 : 64; m->e = xr(m->e, m->c * sizeof(Ent)); }
     m->e[m->n].path = xs(path); m->e[m->n].mode = mode; strcpy(m->e[m->n].h, h); m->n++;
 }
@@ -605,7 +702,9 @@ static void scan(Man *m, const char *dir, int store) {
         } else if (S_ISREG(st.st_mode)) {
             int mode = (st.st_mode & 0100) ? 100755 : 100644; const char *ch = cache_get(rel, &st); char op[200];
             if (ch && (!store || (obj_path(ch, op), exists(op)))) { strcpy(h, ch); madd(m, rel, mode, h); cache_note(rel, &st, h, 1); }
-            else {
+            else if (st.st_size > (off_t)BIG_FILE) {
+                if (put_stream(rel, store, h)) { madd(m, rel, mode, h); cache_note(rel, &st, h, 0); }
+            } else {
                 size_t n; char *d = rd(rel, &n);
                 if (d) { if (store) put(d, n, h); else hashhex(d, n, h); madd(m, rel, mode, h); cache_note(rel, &st, h, 0); free(d); }
             }
@@ -625,7 +724,23 @@ static void scan_all(Man *m, int store) {
     }
     if (add) msort(m);
 }
+/* never write through a symbolic link: a repository could use one to put files outside the folder */
+static void no_link_parents(const char *path) {
+    char *p = xs(path);
+    for (char *q = p; (q = strchr(q, '/')); q++) {
+        *q = 0; struct stat st;
+        if (lstat(p, &st) == 0 && S_ISLNK(st.st_mode)) die("refusing to write through the link '%s'", p);
+        *q = '/';
+    }
+    free(p);
+}
 static void write_ent(const Ent *e) {
+    if (!safe_rel(e->path)) die("refusing to write unsafe path '%s'", e->path);
+    no_link_parents(e->path);
+    if (e->mode != 160000 && e->mode != 120000) {
+        char op[200]; struct stat os; obj_path(e->h, op);
+        if (stat(op, &os) == 0 && os.st_size > (off_t)BIG_FILE) { copy_atomic(op, e->path, e->mode == 100755 ? 0755 : 0644); return; }
+    }
     if (e->mode == 160000) { mkpar(e->path); if (!isdir(e->path)) mkdir(e->path, 0777); return; }   /* submodules are managed by git */
     size_t n; char *d = get(e->h, &n);
     if (e->mode == 120000) { mkpar(e->path); unlink(e->path); char *t = xm(n + 1); memcpy(t, d, n); t[n] = 0; if (symlink(t, e->path)) die("cannot link %s", e->path); free(t); }
@@ -678,6 +793,14 @@ static char *merge_base(const char *a, const char *b) {
 /* ================= git bridge: import ================= */
 static int import_blob(const char *g, char out[65]) {
     if (map_get("g2b", g, out)) return 1;
+    { size_t sl; char *sz = cap(&sl, "git cat-file -s %s 2>/dev/null", g); long long bytes = cap_rc == 0 ? atoll(sz) : -1; free(sz);
+      if (bytes > (long long)BIG_FILE) {
+          char tmp[64]; snprintf(tmp, sizeof tmp, ".bio/obj/.imp-%ld", (long)getpid());
+          if (run("git cat-file blob %s > %s 2>/dev/null", g, tmp) != 0) { unlink(tmp); return 0; }
+          int ok = put_stream(tmp, 1, out); unlink(tmp);
+          if (!ok) return 0;
+          map_pair(out, g); return 1;
+      } }
     size_t n; char *d = cap(&n, "git cat-file blob %s 2>/dev/null", g);
     if (cap_rc != 0) return 0;
     put(d, n, out); map_pair(out, g); free(d); return 1;
@@ -770,8 +893,42 @@ static void gwrite_obj(const char *type, const void *d, size_t n, char hex[41]) 
     }
     free(p); free(b.d);
 }
+/* like gwrite_obj, but the content is read from a file in chunks (for big blobs) */
+static void gwrite_file(const char *type, const char *src, size_t n, char hex[41]) {
+    char hd[64]; int hl = snprintf(hd, sizeof hd, "%s %zu", type, n) + 1;   /* the header ends with a NUL */
+    static char buf[65535]; size_t total = (size_t)hl + n, k;
+    S1 sh; s1_init(&sh); s1_add(&sh, hd, hl);
+    FILE *f = fopen(src, "rb"); if (!f) die("cannot read %s", src);
+    while ((k = fread(buf, 1, sizeof buf, f)) > 0) s1_add(&sh, buf, k);
+    fclose(f); uint8_t o[20]; s1_end(&sh, o); tohex(o, 20, hex);
+    char *p = fmt(".git/objects/%.2s/%s", hex, hex + 2);
+    if (!exists(p)) {
+        char *tmp = fmt("%s.tmp-%ld", p, (long)getpid()); mkpar(p);
+        FILE *z = fopen(tmp, "wb"); f = fopen(src, "rb"); if (!z || !f) die("cannot write %s", p);
+        const uint8_t zh[2] = {0x78, 0x01}; fwrite(zh, 1, 2, z);
+        uint32_t A = 1, B = 0; size_t off = 0;
+        while (off < total) {
+            size_t l = total - off; if (l > 65535) l = 65535;
+            size_t got = 0;
+            if (off < (size_t)hl) { size_t t = hl - off; if (t > l) t = l; memcpy(buf, hd + off, t); got = t; }
+            if (got < l && fread(buf + got, 1, l - got, f) != l - got) { fclose(f); fclose(z); unlink(tmp); die("read failed for %s", src); }
+            uint8_t bh[5] = {(uint8_t)(off + l == total), l & 255, l >> 8, (~l) & 255, ((~l) >> 8) & 255};
+            if (fwrite(bh, 1, 5, z) != 5 || fwrite(buf, 1, l, z) != l) { fclose(f); fclose(z); unlink(tmp); die("write failed for %s (disk full?)", p); }
+            for (size_t i = 0; i < l; i++) { A = (A + (uint8_t)buf[i]) % 65521; B = (B + A) % 65521; }
+            off += l;
+        }
+        uint8_t ad[4] = {B >> 8, B, A >> 8, A}; fwrite(ad, 1, 4, z); fclose(f);
+        if (fflush(z) != 0 || fsync(fileno(z)) != 0 || fclose(z) != 0) { unlink(tmp); die("write failed for %s", p); }
+        chmod(tmp, 0444);
+        if (rename(tmp, p) != 0) { unlink(tmp); die("cannot write %s", p); }
+        free(tmp);
+    }
+    free(p);
+}
 static void bgit(const char *bio, char out[41]) {
     if (map_get("b2g", bio, out)) return;
+    char op[200]; struct stat os; obj_path(bio, op);
+    if (stat(op, &os) == 0 && os.st_size > (off_t)BIG_FILE) { gwrite_file("blob", op, (size_t)os.st_size, out); map_pair(bio, out); return; }
     size_t n; char *d = get(bio, &n); gwrite_obj("blob", d, n, out); map_pair(bio, out); free(d);
 }
 static void tree_build(Ent *e, int n, size_t plen, char out[41]) {
@@ -807,6 +964,8 @@ static void sync_export(void) {
             wrs(".git/config", "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
         }
     }
+    /* git must never write into bio's own folder (a repository could ship .bio/secrets-allow ...): keep it out of git's checkouts */
+    if (have_git() && !exists(".git/info/sparse-checkout")) { mkpar(".git/info/sparse-checkout"); wrs(".git/info/sparse-checkout", "/*\n!/.bio/\n"); run("git config core.sparseCheckout true"); }
     { char *ex = rd(".git/info/exclude", NULL);
       if (!ex || !strstr(ex, ".bio/")) { Buf eb = {0}; if (ex) bs(&eb, ex); if (eb.n && eb.d[eb.n-1] != '\n') bs(&eb, "\n"); bs(&eb, ".bio/\n"); wr(".git/info/exclude", eb.d, eb.n, 0644); } }
     load_refs(); int changed = 0;
@@ -830,7 +989,7 @@ static void sync_export(void) {
 
 
 /* ================= safety nets, git hooks, plugins ================= */
-static int opt_force, opt_nohook, explicit_save, save_rc;
+static int opt_force, opt_nohook, opt_noplug, explicit_save, save_rc;
 static int save_impl(const char *msg, int quiet);
 
 /* ---- secrets guard ---- */
@@ -880,9 +1039,12 @@ static int secrets_ok(Man *w, Chg *c, int nc) {
         const char *why = NULL;
         if (name_is_secret(c[i].p)) why = "secret-looking file name";
         else {
-            size_t n; char *d = get(e->h, &n);
-            if (n < (2u << 20) && !memchr(d, 0, n)) why = secret_content(d);
-            free(d);
+            char op[200]; struct stat os; obj_path(e->h, op);
+            if (stat(op, &os) == 0 && os.st_size < (2 << 20)) {
+                size_t n; char *d = get(e->h, &n);
+                if (!memchr(d, 0, n)) why = secret_content(d);
+                free(d);
+            }
         }
         if (why) { bf(&rep, "  %s  (%s)\n", c[i].p, why); bad++; }
     }
@@ -925,6 +1087,13 @@ static int run_hook(const char *name, const char *arg) {
 }
 
 /* ---- plugins ---- */
+/* the plugin header, embedded so a single "cc bio.c" still works.  "make" builds it from bio_plugin.h instead;
+ * "make check" fails when the two copies differ. */
+#ifdef BIO_USE_INC
+static const char PLUGIN_H[] =
+#include "plugin_h.inc"
+;
+#else
 static const char PLUGIN_H[] =
 "/* bio_plugin.h - everything a bio plugin can use.\n"
 " *\n"
@@ -947,6 +1116,9 @@ static const char PLUGIN_H[] =
 "#include <stddef.h>\n"
 "#define BIO_API_VERSION 1\n"
 "\n"
+"/* every plugin exports its API version, so bio can refuse a plugin built for a newer bio */\n"
+"const int bio_plugin_api = BIO_API_VERSION;\n"
+"\n"
 "typedef struct bio_api {\n"
 "    int         version;                       /* BIO_API_VERSION */\n"
 "    const char *root;                          /* the repository folder (also the current folder while you run) */\n"
@@ -964,6 +1136,7 @@ static const char PLUGIN_H[] =
 "} bio_api;\n"
 "\n"
 "#endif\n";
+#endif
 
 typedef struct bio_api {
     int version; const char *root, *cwd;
@@ -977,11 +1150,11 @@ typedef struct bio_api {
 } bio_api;
 static const char *api_head(void) { return head_commit(); }
 static const char *api_branch(void) { return cur_branch(); }
-static int api_sh(const char *f, ...) {
+PF(1, 2) static int api_sh(const char *f, ...) {
     va_list a; va_start(a, f); char *cmd = NULL; if (vasprintf(&cmd, f, a) < 0) die("out of memory"); va_end(a);
     return run("%s", cmd);
 }
-static char *api_sh_out(const char *f, ...) {
+PF(1, 2) static char *api_sh_out(const char *f, ...) {
     va_list a; va_start(a, f); char *cmd = NULL; if (vasprintf(&cmd, f, a) < 0) die("out of memory"); va_end(a);
     return cap(NULL, "%s", cmd);
 }
@@ -1007,7 +1180,7 @@ static int api_history(int limit, void (*cb)(const char *, const char *, long, c
     return n;
 }
 static int api_save(const char *msg) { int e = explicit_save; explicit_save = 0; int r = save_impl(msg, 1); explicit_save = e; return r; }
-static void api_fail(const char *f, ...) {
+PF(1, 2) static void api_fail(const char *f, ...) {
     va_list a; va_start(a, f); fprintf(stderr, "bio: "); vfprintf(stderr, f, a); fputc('\n', stderr); va_end(a); exit(1);
 }
 static const char *ext_dir(void);
@@ -1129,7 +1302,9 @@ static void *plug_load(const char *name, int force, int quiet) {
         char *s = fmt("%s\n", hh); wrs(hf, s);
     }
     void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
-    if (!h) fprintf(stderr, "bio: cannot load plugin '%s': %s\n", name, dlerror());
+    if (!h) { fprintf(stderr, "bio: cannot load plugin '%s': %s\n", name, dlerror()); return NULL; }
+    const int *pv = (const int *)dlsym(h, "bio_plugin_api");
+    if (pv && *pv > 1) { fprintf(stderr, "bio: plugin '%s' was written for a newer bio (plugin API %d, this bio has 1)\n", name, *pv); dlclose(h); return NULL; }
     return h;
 }
 static int plug_run(const char *name, int argc, char **argv) {
@@ -1156,7 +1331,7 @@ static int plug_hooks(int after, const char *id, const char *msg) {
     for (int i = 0; i < n; i++) {
         void *h = plug_load(names[i], 0, 1);
         if (!h) {
-            if (!after) { fprintf(stderr, "bio: save cancelled - plugin '%s' does not work (fix it, or remove it: bio plugin rm %s)\n", names[i], names[i]); return 0; }
+            if (!after) { fprintf(stderr, "bio: save cancelled - plugin '%s' does not work (fix it, remove it: bio plugin rm %s, or skip plugins once: bio save --no-plugins)\n", names[i], names[i]); return 0; }
             continue;
         }
         if (!after) {
@@ -1298,7 +1473,7 @@ static int save_impl(const char *msg, int quiet) {
     if (explicit_save) {
         if (!lfs_ok(c, nc)) { save_rc = 1; return 0; }
         if (!opt_force && !secrets_ok(&w, c, nc)) { save_rc = 1; return 0; }
-        if (!plug_hooks(0, NULL, m)) { save_rc = 1; return 0; }
+        if (!opt_noplug && !plug_hooks(0, NULL, m)) { save_rc = 1; return 0; }
         if (!opt_nohook && isdir(".git") && have_git()) {
             run("git add -A >/dev/null 2>&1");
             int hrc = run_hook("pre-commit", NULL);
@@ -1324,6 +1499,7 @@ static int cmd_save(char **a, int n) {
     while (n && a[0][0] == '-' && a[0][1]) {
         if (!strcmp(a[0], "-f") || !strcmp(a[0], "--force")) opt_force = 1;
         else if (!strcmp(a[0], "-n") || !strcmp(a[0], "--no-verify")) opt_nohook = 1;
+        else if (!strcmp(a[0], "--no-plugins")) opt_noplug = 1;
         else if (!strcmp(a[0], "-m") && n > 1) { a++; n--; break; }
         a++; n--;
     }
@@ -1332,7 +1508,7 @@ static int cmd_save(char **a, int n) {
     if (saved) {
         sync_export();
         run_hook("post-commit", NULL);
-        char *id = readline(".bio/LAST_SAVE"); plug_hooks(1, id ? id : "", msg);
+        char *id = readline(".bio/LAST_SAVE"); if (!opt_noplug) plug_hooks(1, id ? id : "", msg);
     }
     return save_rc;
 }
@@ -1411,6 +1587,49 @@ static int cmd_restore(char **a, int n) {
     if (!bad) puts("(these are now unsaved changes: bio save keeps them, bio undo drops them)");
     return bad;
 }
+/* bio tidy: delete saved data that no branch, undo step or merge needs any more (and is older than 14 days) */
+static int cmd_tidy(char **a, int n) {
+    int yes = n && (!strcmp(a[0], "-y") || !strcmp(a[0], "--yes"));
+    Set roots = {0}, commits = {0}, keep = {0};
+    load_refs(); for (int i = 0; i < nrefs; i++) sadd(&roots, refs[i].h);
+    char *hc = head_commit(); if (hc) sadd(&roots, hc);
+    static const char *one[] = {".bio/MERGE_HEAD", ".bio/LAST_SAVE", NULL};
+    for (int i = 0; one[i]; i++) { char *r = readline(one[i]); if (r && strlen(r) == 64) sadd(&roots, r); }
+    { char *u = rd(".bio/UNDO", NULL); if (u) for (char *l = strtok(u, "\n"); l; l = strtok(NULL, "\n")) if (strlen(l) == 64) sadd(&roots, l); }
+    for (int i = 0; i < roots.c; i++) if (roots.used[i]) { char p[200]; obj_path(roots.k[i], p); if (exists(p)) ancestors(roots.k[i], &commits); }
+    for (int i = 0; i < commits.c; i++) if (commits.used[i]) {
+        Cm c; rcm(commits.k[i], &c); sadd(&keep, commits.k[i]); sadd(&keep, c.tree);
+        Man m = {0}; mload_tree(c.tree, &m); for (int k = 0; k < m.n; k++) sadd(&keep, m.e[k].h);
+    }
+    DIR *D = opendir(".bio/obj"); if (!D) die("no objects folder");
+    long drop = 0, young = 0, kept = 0; double bytes = 0; time_t now = time(NULL); struct dirent *e;
+    while ((e = readdir(D))) {
+        if (strlen(e->d_name) != 2 || e->d_name[0] == '.') continue;
+        char *dp = fmt(".bio/obj/%s", e->d_name); DIR *E = opendir(dp); if (!E) { free(dp); continue; }
+        struct dirent *f;
+        while ((f = readdir(E))) {
+            if (f->d_name[0] == '.') continue;
+            char full[80]; snprintf(full, sizeof full, "%s%s", e->d_name, f->d_name);
+            if (strlen(full) != 64 || shas(&keep, full)) { kept++; continue; }
+            char *fp = fmt("%s/%s", dp, f->d_name); struct stat st;
+            if (stat(fp, &st) != 0) { free(fp); continue; }
+            if (now - st.st_mtime < 14 * 86400) { young++; free(fp); continue; }
+            drop++; bytes += (double)st.st_size;
+            if (yes) {
+                char *mp = fmt(".bio/map/b2g/%s", full), *g = readline(mp);
+                if (g && strlen(g) == 40) { char *gp = fmt(".bio/map/g2b/%s", g); unlink(gp); free(gp); }
+                unlink(mp); free(mp); unlink(fp);
+            }
+            free(fp);
+        }
+        closedir(E); if (yes) rmdir(dp); free(dp);
+    }
+    closedir(D);
+    if (yes) printf("removed %ld unused object%s, freed %.1f MB (%ld still needed, %ld too recent to remove)\n", drop, drop == 1 ? "" : "s", bytes / 1048576.0, kept, young);
+    else printf("%ld unused object%s (%.1f MB) could be removed; %ld are needed, %ld are too recent.\n%s", drop, drop == 1 ? "" : "s", bytes / 1048576.0, kept, young,
+                drop ? "Remove them with:  bio tidy -y\n" : "");
+    return 0;
+}
 static int cmd_verify(void) {
     DIR *D = opendir(".bio/obj"); if (!D) die("no objects folder"); long ok = 0, bad = 0; struct dirent *e;
     while ((e = readdir(D))) {
@@ -1419,9 +1638,9 @@ static int cmd_verify(void) {
         if (E) { struct dirent *f;
             while ((f = readdir(E))) {
                 if (f->d_name[0] == '.') continue;
-                char *fp = fmt("%s/%s", dp, f->d_name); size_t n; char *d = rd(fp, &n); char h[65];
-                if (d) { hashhex(d, n, h); char want[80]; snprintf(want, sizeof want, "%s%s", e->d_name, f->d_name);
-                    if (strcmp(h, want)) { printf("damaged: %s\n", want); bad++; } else ok++; free(d); }
+                char *fp = fmt("%s/%s", dp, f->d_name); char h[65];
+                if (put_stream(fp, 0, h)) { char want[80]; snprintf(want, sizeof want, "%s%s", e->d_name, f->d_name);
+                    if (strcmp(h, want)) { printf("damaged: %s\n", want); bad++; } else ok++; }
                 else { printf("unreadable: %s\n", fp); bad++; }
                 free(fp);
             }
@@ -1651,7 +1870,7 @@ static int cmd_clone(char **a, int n) {
     int video = strstr(url, "youtube.com") || strstr(url, "youtu.be") || strstr(url, "vimeo.com") || strstr(url, "tiktok.com") ||
                 strstr(url, "twitter.com") || strstr(url, "x.com/") || ends(url, ".mp4") || ends(url, ".mkv") || ends(url, ".webm") || ends(url, ".mov");
     int web = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
-    char *uq = shq(url), *dq = shq(dest); int rc = 0;
+    char *uq = shq(url), *dq = shq(dest); int rc = 0, gitclone = 0;
     if (video) {
         const char *tool = run("command -v yt-dlp >/dev/null 2>&1") == 0 ? "yt-dlp" : run("command -v youtube-dl >/dev/null 2>&1") == 0 ? "youtube-dl" : NULL;
         if (!tool) die("video download needs yt-dlp:  pip install yt-dlp");
@@ -1664,9 +1883,11 @@ static int cmd_clone(char **a, int n) {
         if (!rc) { mkdir(dest, 0777); rc = ends(url, ".zip") ? run("unzip -q -o %s -d %s", tq, dq) : run("tar xzf %s -C %s", tq, dq); }
         unlink(tmp);
     } else if (isdir(url) && !isdir(fmt("%s/.git", url)) && !(exists(fmt("%s/HEAD", url)) && isdir(fmt("%s/objects", url)))) rc = run("cp -a %s %s", uq, dq);
-    else { if (!have_git()) die("git is needed to clone git repositories"); rc = run("git clone %s %s", uq, dq); }
+    else { if (!have_git()) die("git is needed to clone git repositories"); rc = run("git clone %s %s", uq, dq); gitclone = 1; }
     if (rc) die("download failed");
     if (chdir(dest)) die("cannot enter %s", dest);
+    /* a git repository can ship a ".bio" folder (secrets-allow, nosync ...): that is never ours, so it goes before bio makes its own */
+    if (gitclone && isdir(".bio")) { fprintf(stderr, "bio: the repository contains a .bio folder; ignoring it\n"); run("rm -rf .bio"); }
     if (!isdir(".bio")) { make_dirs(); }
     if (!getcwd(root, sizeof root)) die("cannot read folder");
     load_ignore(); sync_import();
@@ -1702,6 +1923,7 @@ static void help(void) {
 "  bio show [id]            what one version changed\n"
 "  bio restore <id> <file>  get a file back from an older version\n"
 "  bio verify               check that nothing in .bio is damaged\n"
+"  bio tidy [-y]            free space: remove unused saved data older than 14 days (-y to do it)\n"
 "  bio l [n|all]            history\n\n"
 "UNDO\n"
 "  bio undo [files]         throw away unsaved changes (bio redo brings them back)\n"
@@ -1722,7 +1944,8 @@ static void help(void) {
 "  bio <name> [args]        run it          bio plugin list | build | rm <name> | path\n\n"
 "SAFETY\n"
 "  bio save refuses files that look like secrets (keys, .env, tokens); override: bio save -f\n"
-"  bio save runs your git hooks (pre-commit, commit-msg, post-commit); skip: bio save -n\n\n"
+"  bio save runs your git hooks (pre-commit, commit-msg, post-commit); skip: bio save -n\n"
+"  bio save runs your plugins' before-save checks; skip: bio save --no-plugins\n\n"
 "  anything else            goes straight to git:  bio rebase, bio stash, bio tag, bio blame ...");
 }
 
@@ -1732,6 +1955,7 @@ int main(int argc, char **argv) {
     const char *c = argv[1]; char **a = argv + 2; int n = argc - 2;
     if (!strcmp(c, "help") || !strcmp(c, "-h") || !strcmp(c, "--help")) { help(); return 0; }
     if (!strcmp(c, "version") || !strcmp(c, "--version")) { puts("bio " VERSION); return 0; }
+    if (!strcmp(c, "--plugin-header")) { fputs(PLUGIN_H, stdout); return 0; }
     if (!strcmp(c, "who")) return cmd_who(a, n);
     if (!strcmp(c, "config")) return cmd_config(a, n);
     if (!strcmp(c, "make") || !strcmp(c, "init")) return cmd_make();
@@ -1744,6 +1968,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "show")) { cmd_show(a, n); return 0; }
     else if (!strcmp(c, "restore")) rc = cmd_restore(a, n);
     else if (!strcmp(c, "verify")) return cmd_verify();
+    else if (!strcmp(c, "tidy")) return cmd_tidy(a, n);
     else if (!strcmp(c, "l") || !strcmp(c, "log")) { cmd_log(a, n); return 0; }
     else if (!strcmp(c, "br") || !strcmp(c, "branch")) rc = cmd_branch(a, n);
     else if (!strcmp(c, "sw") || !strcmp(c, "switch") || !strcmp(c, "checkout") || !strcmp(c, "co")) rc = cmd_switch(a, n);

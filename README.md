@@ -38,12 +38,13 @@ bio l                     # history
 | Start | `bio make` | start a bio folder here |
 | | `bio clone <url> [name]` | download a git repo, .zip/.tar.gz or folder |
 | | `bio who <name> <email>` | say who you are |
-| Everyday | `bio save [message]` | save everything (`-f` overrides the secret check, `-n` skips git hooks) |
+| Everyday | `bio save [message]` | save everything (`-f` overrides the secret check, `-n` skips git hooks, `--no-plugins` skips plugin checks) |
 | | `bio s` | what changed? |
 | | `bio d [a] [b]` | show the changes |
 | | `bio show [id]` | what one version changed |
 | | `bio restore <id> <file>` | get a file back from an older version |
 | | `bio verify` | check that nothing in `.bio` is damaged |
+| | `bio tidy [-y]` | free space: remove saved data that nothing needs any more and is older than 14 days (`-y` does it; without it bio only shows what it would remove) |
 | | `bio l [n\|all]` | history |
 | Undo | `bio undo [files]` / `bio redo` | throw away unsaved changes / bring them back |
 | | `bio back [n\|id]` | look at an older version |
@@ -66,6 +67,10 @@ bio plugin list | build | rm <name> | path
 Plugins can also hook into saving (`bio_before_save` can cancel a save, `bio_after_save` runs afterwards). See [`bio_plugin.h`](bio_plugin.h) for the API and [`examples/guard.c`](examples/guard.c) for a real plugin that blocks saves containing conflict markers, `NOCOMMIT` or leftover debug code.
 
 Plugins live outside the repository, so a repository can never ship code that runs on your machine.
+
+Security notes: paths coming from a repository that point into `.bio` or `.git` (or use `..`) are ignored, bio never writes through symbolic links, and git is kept out of the `.bio` folder (sparse checkout), so a repository can't plant files such as `.bio/secrets-allow`. Files bigger than 4 MB are hashed, saved, restored and exported to the git mirror in chunks, without loading them into memory.
+
+Building: `make` builds bio with the plugin header taken from `bio_plugin.h`; `cc bio.c -ldl` works too (it uses the copy inside `bio.c`), and `make check` verifies that the two copies are the same.
 
 ## License
 

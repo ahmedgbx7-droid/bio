@@ -3,3 +3,4 @@ bio
 *.so
 .bio/
 .env
+plugin_h.inc
