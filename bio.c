@@ -905,6 +905,43 @@ static int import_rev(const char *sha) {
     return map_get("g2b", sha, b);
 }
 static char *skips[64]; static int nskips;
+/* ---- sync memory: .bio/synced/<branch> holds the last (bio id, git id) pair the two sides agreed on.
+ * With it bio can tell who moved: only git (reset, amend, rebase: follow git, even backwards), only bio (export),
+ * or both (a real divergence, reported once; settle it with: bio sync --prefer-bio | --prefer-git). ---- */
+static int synced_get(const char *name, char rb[65], char rg[41]) {
+    char *p = fmt(".bio/synced/%s", name), *l = readline(p); free(p);
+    if (!l || strlen(l) != 105 || l[64] != ' ') return 0;
+    char b[65], g[41]; memcpy(b, l, 64); b[64] = 0; memcpy(g, l + 65, 40); g[40] = 0;
+    if (!is_id(b) || !is_sha1(g)) return 0;
+    strcpy(rb, b); strcpy(rg, g); return 1;
+}
+static void synced_set(const char *name, const char *b, const char *g) {
+    char ob[65], og[41]; if (synced_get(name, ob, og) && !strcmp(ob, b) && !strcmp(og, g)) return;
+    char *p = fmt(".bio/synced/%s", name), *s2 = fmt("%s %s\n", b, g); wrs(p, s2); free(p); free(s2);
+}
+/* .bio/diverged: one line per branch that changed on both sides: "<branch> <bio id> <id git has>" */
+static void div_rewrite(const char *name, const char *line) {   /* drop the old line for name, add line (if any) */
+    char *old = rd(".bio/diverged", NULL); Buf b = {0}; size_t nl = strlen(name);
+    if (old) for (char *l = old; *l; ) {
+        char *e = strchr(l, '\n'); size_t len = e ? (size_t)(e - l) : strlen(l);
+        if (!(len > nl && !strncmp(l, name, nl) && l[nl] == ' ')) { bp(&b, l, len); bs(&b, "\n"); }
+        l += len + (e ? 1 : 0);
+    }
+    if (line) { bs(&b, line); bs(&b, "\n"); }
+    if (b.n) wr(".bio/diverged", b.d, b.n, 0644); else unlink(".bio/diverged");
+}
+static void div_clear(const char *name) { if (exists(".bio/diverged")) div_rewrite(name, NULL); }
+static void diverge(const char *name, const char *cur, const char *theirs) {
+    char *line = fmt("%s %s %s", name, cur, theirs), *old = rd(".bio/diverged", NULL);
+    int seen = old && strstr(old, line);
+    if (!seen) {
+        fprintf(stderr, "bio: branch '%s' changed in bio AND in git since they last agreed. Both are left as they are.\n"
+                        "     Keep bio's version:  bio sync --prefer-bio     Keep git's version:  bio sync --prefer-git\n", name);
+        div_rewrite(name, line);
+    }
+    free(line);
+    if (nskips < 64) skips[nskips++] = xs(name);
+}
 static void sync_import(void) {
     if (!isdir(".git") || !have_git() || exists(".bio/nosync")) return;
     char *o = cap(NULL, "git for-each-ref --format='%%(objectname) %%(refname)' refs/heads 2>/dev/null");
@@ -914,12 +951,17 @@ static void sync_import(void) {
         l[40] = 0; const char *sha = l, *name = l + 52; char bt[65];
         if (!is_sha1(sha) || !valid_name(name)) continue;
         if (!import_rev(sha) || !map_get("g2b", sha, bt)) continue;
-        char *cur = ref_get(name);
-        if (!cur) ref_set(name, bt);
-        else if (strcmp(cur, bt)) {
-            if (is_anc(bt, cur)) { /* bio is ahead; export will update git */ }
-            else if (is_anc(cur, bt)) ref_set(name, bt);
-            else { fprintf(stderr, "bio: branch '%s' differs between bio and git; leaving git's copy alone\n", name); if (nskips < 64) skips[nskips++] = xs(name); }
+        char *cur = ref_get(name), rb[65], rg[41];
+        int rec = synced_get(name, rb, rg);
+        if (!cur) { ref_set(name, bt); synced_set(name, bt, sha); }
+        else if (!strcmp(cur, bt)) { synced_set(name, bt, sha); div_clear(name); }
+        else {
+            int gmoved = rec && strcmp(rg, sha), bmoved = rec && strcmp(rb, cur);
+            if (rec && gmoved && !bmoved) { ref_set(name, bt); synced_set(name, bt, sha); div_clear(name); }   /* only git moved: follow it, even backwards or rewritten */
+            else if (rec && !gmoved && bmoved) { /* only bio moved: export will update git */ }
+            else if (is_anc(bt, cur)) { /* bio is ahead; export will update git */ }
+            else if (is_anc(cur, bt)) { ref_set(name, bt); synced_set(name, bt, sha); div_clear(name); }
+            else diverge(name, cur, bt);
         }
     }
     char *gh = readline(".git/HEAD"), *rec = readline(".bio/gitHEAD");
@@ -1047,6 +1089,7 @@ static void sync_export(void) {
         char g[41]; export_commit(refs[i].h, g);
         char *p = fmt(".git/refs/heads/%s", refs[i].name), *old = readline(p);
         if (!old || strcmp(old, g)) { char *s = fmt("%s\n", g); wrs(p, s); changed = 1; }
+        synced_set(refs[i].name, refs[i].h, g);
     }
     char *hr = head_raw(), *want = NULL;
     if (hr && !strncmp(hr, "ref: ", 5)) want = fmt("ref: refs/heads/%s", hr + 5);
@@ -1797,6 +1840,7 @@ static int cmd_branch(char **a, int n) {
             char *q = shq(a[1]); run("git update-ref -d refs/heads/%s >/dev/null 2>&1", q); free(q);
         }
         p = fmt(".git/refs/heads/%s", a[1]); unlink(p); free(p);
+        p = fmt(".bio/synced/%s", a[1]); unlink(p); free(p); div_clear(a[1]);
         printf("deleted branch %s (it was at %.8s)\n", a[1], tip); return 0;
     }
     if (!valid_name(a[0])) die("bad branch name");
@@ -2042,7 +2086,26 @@ static int cmd_clone(char **a, int n) {
 static int cmd_sync(char **a, int n) {
     if (n && !strcmp(a[0], "off")) { wrs(".bio/nosync", "1\n"); puts("git mirror off"); return 0; }
     if (n && !strcmp(a[0], "on")) { unlink(".bio/nosync"); sync_import(); sync_export(); puts("git mirror on"); return 0; }
-    sync_import(); sync_export(); puts(exists(".bio/nosync") ? "git mirror is off (bio sync on)" : "bio and .git are in sync"); return 0;
+    int pb = n && !strcmp(a[0], "--prefer-bio"), pg = n && !strcmp(a[0], "--prefer-git");
+    if (n && !pb && !pg) die("usage: bio sync [on|off|--prefer-bio [branch]|--prefer-git [branch]]");
+    sync_import();
+    if (pb || pg) {
+        char *d = rd(".bio/diverged", NULL); int done = 0;
+        for (char *l = d ? xs(d) : NULL, *sv = NULL, *ln = l ? strtok_r(l, "\n", &sv) : NULL; ln; ln = strtok_r(NULL, "\n", &sv)) {
+            char *sp = strchr(ln, ' '); if (!sp) continue; *sp = 0; const char *name = ln, *rest = sp + 1;
+            if (n > 1 && strcmp(a[1], name)) continue;
+            const char *theirs = strrchr(rest, ' '); theirs = theirs ? theirs + 1 : rest;
+            if (!valid_name(name)) continue;
+            if (pg && is_id(theirs)) { ref_set(name, theirs);
+                char *q = shq(name), *o = cap(NULL, "git rev-parse -q --verify refs/heads/%s 2>/dev/null", q); trim(o);
+                if (is_sha1(o)) synced_set(name, theirs, o); free(o); free(q); }
+            div_clear(name); done++;
+            printf("%s: kept %s's version\n", name, pb ? "bio" : "git");
+        }
+        if (!done) puts("nothing to settle");
+        nskips = 0;
+    }
+    sync_export(); puts(exists(".bio/nosync") ? "git mirror is off (bio sync on)" : "bio and .git are in sync"); return 0;
 }
 static int cmd_grep(char **a, int n) {
     if (!n) die("usage: bio grep <text>");

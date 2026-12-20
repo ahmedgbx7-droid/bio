@@ -183,12 +183,35 @@ t_branch_delete() {            # A5: -d refuses unmerged work, -D forces, and a 
   must_fail git rev-parse --verify -q refs/heads/feat; "$BIO" s >/dev/null; ! "$BIO" br | grep -q feat
 }
 
+gitrepo() { mkdir -p "$1"; cd "$1"; git init -q; for i in 1 2 3; do echo $i > f; git add -A; git commit -qm "c$i"; done; "$BIO" make >/dev/null; "$BIO" who Tester t@test.example >/dev/null; }
+t_sync_follows_git_reset() {   # A2: git reset --hard / amend are followed by bio and not undone by the export
+  gitrepo "$T/s1"; git reset -q --hard HEAD~1
+  says 'everything saved' "$BIO" s; [ "$("$BIO" l | wc -l)" -eq 2 ]; [ "$(git rev-parse HEAD)" = "$(git rev-parse HEAD)" ]
+  "$BIO" sync >/dev/null; [ "$(git log --oneline | wc -l)" -eq 2 ]; [ "$(cat f)" = 2 ]
+  git commit -q --amend -m rewritten; "$BIO" s >/dev/null; says 'rewritten' "$BIO" l; [ "$("$BIO" l | wc -l)" -eq 2 ]
+  "$BIO" sync >/dev/null; [ "$(git log -1 --format=%s)" = rewritten ]
+}
+mkdiverge() {                  # both sides move: bio saves one file, git commits another
+  gitrepo "$1"; "$BIO" sync >/dev/null; "$BIO" sync off >/dev/null; echo b > bf; "$BIO" save bio-side >/dev/null
+  echo g > gf; git add gf; git commit -qm git-side
+}
+t_sync_divergence() {          # A2: a real divergence is reported once; --prefer-git / --prefer-bio settle it
+  mkdiverge "$T/s2"; says 'changed in bio AND in git' "$BIO" sync on
+  [ "$("$BIO" sync 2>&1 | grep -c 'changed in bio AND')" = 0 ]
+  "$BIO" sync --prefer-git >/dev/null; [ "$("$BIO" l | head -1 | cut -c10-)" != "" ]; says 'git-side' "$BIO" l; [ ! -e .bio/diverged ]
+  mkdiverge "$T/s3"; "$BIO" sync on >/dev/null 2>&1; "$BIO" sync --prefer-bio >/dev/null
+  [ "$(git log -1 --format=%s)" = bio-side ]; [ ! -e .bio/diverged ]
+}
+
+# the second teammate keeps new tests in tests/team2.sh (defines t_* functions and sets EXTRA_TESTS="t_a t_b") so run.sh never conflicts
+[ -f "$(dirname "$0")/team2.sh" ] && . "$(dirname "$0")/team2.sh"
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence $EXTRA_TESTS; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"
