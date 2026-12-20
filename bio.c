@@ -513,8 +513,21 @@ static char *ref_get(const char *name) {
     if (r && !is_id(r)) r = NULL;
     return r;
 }
+/* ---- .bio/reflog: append-only history of every branch and HEAD move: "<time> <action> <branch|HEAD> <old|-> <new|->" ---- */
+static const char *rl_action = "ref";   /* the command that is making the change (set in main) */
+static void reflog_add(const char *branch, const char *old, const char *nw) {
+    if (!isdir(".bio")) return;
+    char act[40]; snprintf(act, sizeof act, "%s", rl_action);
+    for (char *q = act; *q; q++) if ((unsigned char)*q <= 32 || *q == 127) *q = '_';
+    int fd = open(".bio/reflog", O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;   /* the log must never stop real work */
+    char line[400]; int n = snprintf(line, sizeof line, "%ld %s %s %s %s\n", (long)time(NULL), act, branch, old ? old : "-", nw ? nw : "-");
+    if (n > 0 && n < (int)sizeof line && write(fd, line, (size_t)n) < 0) { /* ignore */ }
+    fsync(fd); close(fd);
+}
+static char *ref_get(const char *name);
 static void ref_set(const char *name, const char *h) {
     if (!valid_name(name) || !is_id(h)) die("bad branch name or version id");
+    char *old = ref_get(name); if (!old || strcmp(old, h)) reflog_add(name, old, h);
     char *p = fmt(".bio/refs/%s", name), *s = fmt("%s\n", h); wrs(p, s); free(p); free(s);
 }
 static char *head_raw(void) { return readline(".bio/HEAD"); }
@@ -524,8 +537,15 @@ static char *head_commit(void) {
     if (!strncmp(h, "ref: ", 5)) return ref_get(h + 5);
     return is_id(h) ? h : NULL;
 }
-static void set_head_branch(const char *n) { char *s = fmt("ref: %s\n", n); wrs(".bio/HEAD", s); free(s); }
-static void set_head_commit(const char *h) { char *s = fmt("%s\n", h); wrs(".bio/HEAD", s); free(s); }
+static char *head_word(void) { char *h = head_raw(); if (h && !strncmp(h, "ref: ", 5)) return fmt("ref:%s", h + 5); return h ? xs(h) : NULL; }
+static void set_head_branch(const char *n) {
+    char *old = head_word(), *nw = fmt("ref:%s", n); if (!old || strcmp(old, nw)) reflog_add("HEAD", old, nw);
+    char *s = fmt("ref: %s\n", n); wrs(".bio/HEAD", s); free(s); free(old); free(nw);
+}
+static void set_head_commit(const char *h) {
+    char *old = head_word(); if (!old || strcmp(old, h)) reflog_add("HEAD", old, h);
+    char *s = fmt("%s\n", h); wrs(".bio/HEAD", s); free(s); free(old);
+}
 static void advance(const char *h) { char *b = cur_branch(); if (b) ref_set(b, h); else set_head_commit(h); }
 
 typedef struct { char *name; char h[65]; } Ref;
@@ -942,7 +962,7 @@ static void diverge(const char *name, const char *cur, const char *theirs) {
     free(line);
     if (nskips < 64) skips[nskips++] = xs(name);
 }
-static void sync_import(void) {
+static void sync_import_do(void) {
     if (!isdir(".git") || !have_git() || exists(".bio/nosync")) return;
     char *o = cap(NULL, "git for-each-ref --format='%%(objectname) %%(refname)' refs/heads 2>/dev/null");
     char *sv;
@@ -1069,6 +1089,7 @@ static void export_commit(const char *h, char out[41]) {
     free(st);
     if (!map_get("b2g", h, out)) die("internal error: %.8s was not exported", h);
 }
+static void sync_import(void) { const char *prev = rl_action; rl_action = "sync"; sync_import_do(); rl_action = prev; }
 static void sync_export(void) {
     if (exists(".bio/nosync")) return;
     if (!isdir(".git")) {
@@ -1744,6 +1765,23 @@ static int cmd_restore(char **a, int n) {
     return bad;
 }
 /* bio tidy: delete saved data that no branch, undo step or merge needs any more (and is older than 14 days) */
+/* bio reflog [n|all]: every move of a branch or of HEAD, newest first */
+static int cmd_reflog(char **a, int n) {
+    long lim = 30; if (n && !strcmp(a[0], "all")) lim = -1; else if (n && atol(a[0]) > 0) lim = atol(a[0]);
+    char *d = rd(".bio/reflog", NULL); if (!d || !*d) { puts("nothing logged yet"); return 0; }
+    long cnt = 0; char **ls = NULL; size_t nl = 0;
+    for (char *l = d; *l; ) { char *e = strchr(l, '\n'); if (e) *e = 0; if (*l) { ls = realloc(ls, (nl + 1) * sizeof *ls); if (!ls) die("out of memory"); ls[nl++] = l; } if (!e) break; l = e + 1; }
+    for (size_t i = nl; i-- > 0 && (lim < 0 || cnt < lim); cnt++) {
+        char *l = xs(ls[i]), *f[5] = {0}; int k = 0; char *sv;
+        for (char *t = strtok_r(l, " ", &sv); t && k < 5; t = strtok_r(NULL, " ", &sv)) f[k++] = t;
+        if (k < 5) { free(l); continue; }
+        time_t tt = (time_t)atol(f[0]); struct tm *tm = localtime(&tt); char ts[32] = "?";
+        if (tm) strftime(ts, sizeof ts, "%Y-%m-%d %H:%M", tm);
+        printf("%s  %-10s %-12s %.8s -> %.8s\n", ts, f[1], f[2], f[3], f[4]);
+        free(l);
+    }
+    free(ls); return 0;
+}
 static int cmd_tidy(char **a, int n) {
     int yes = n && (!strcmp(a[0], "-y") || !strcmp(a[0], "--yes"));
     Set roots = {0}, commits = {0}, keep = {0};
@@ -1751,6 +1789,10 @@ static int cmd_tidy(char **a, int n) {
     char *hc = head_commit(); if (hc) sadd(&roots, hc);
     static const char *one[] = {".bio/MERGE_HEAD", ".bio/LAST_SAVE", NULL};
     for (int i = 0; one[i]; i++) { char *r = readline(one[i]); if (r && is_id(r)) sadd(&roots, r); }
+    { char *rl = rd(".bio/reflog", NULL), *sv; time_t lim = time(NULL) - 90 * 86400;   /* the reflog keeps old versions alive for 90 days */
+      if (rl) for (char *l = strtok_r(rl, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) {
+          char *f[5] = {0}, *sv2; int k = 0; for (char *t = strtok_r(l, " ", &sv2); t && k < 5; t = strtok_r(NULL, " ", &sv2)) f[k++] = t;
+          if (k == 5 && (time_t)atol(f[0]) >= lim) { if (is_id(f[3])) sadd(&roots, f[3]); if (is_id(f[4])) sadd(&roots, f[4]); } } }
     { char *u = rd(".bio/UNDO", NULL), *sv; if (u) for (char *l = strtok_r(u, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) if (is_id(l)) sadd(&roots, l); }
     for (int i = 0; i < roots.c; i++) if (roots.used[i]) { char p[200]; obj_path(roots.k[i], p); if (exists(p)) ancestors(roots.k[i], &commits); }
     for (int i = 0; i < commits.c; i++) if (commits.used[i]) {
@@ -1841,6 +1883,7 @@ static int cmd_branch(char **a, int n) {
         }
         p = fmt(".git/refs/heads/%s", a[1]); unlink(p); free(p);
         p = fmt(".bio/synced/%s", a[1]); unlink(p); free(p); div_clear(a[1]);
+        reflog_add(a[1], tip, NULL);
         printf("deleted branch %s (it was at %.8s)\n", a[1], tip); return 0;
     }
     if (!valid_name(a[0])) die("bad branch name");
@@ -2133,7 +2176,8 @@ static void help(void) {
 "  bio l [n|all]            history\n\n"
 "UNDO\n"
 "  bio undo [files]         throw away unsaved changes (bio redo brings them back)\n"
-"  bio back [n|id]          go look at an older version (bio sw <branch> to return)\n\n"
+"  bio back [n|id]          go look at an older version (bio sw <branch> to return)\n"
+"  bio reflog [n|all]       every move of a branch or HEAD (kept 90 days by bio tidy)\n\n"
 "BRANCHES\n"
 "  bio br [name]            list branches / make one      (bio br -d name = delete)\n"
 "  bio sw [-c] <name|id>    switch branch (-c makes a new one)\n"
@@ -2167,7 +2211,7 @@ int main(int argc, char **argv) {
     if (!strcmp(c, "make") || !strcmp(c, "init")) return cmd_make();
     if (!strcmp(c, "clone")) return cmd_clone(a, n);
     require_repo(); lock_take(); load_ignore(); sync_import();
-    int rc = 0;
+    rl_action = c; int rc = 0;
     if (!strcmp(c, "save") || !strcmp(c, "commit") || !strcmp(c, "c")) rc = cmd_save(a, n);
     else if (!strcmp(c, "s") || !strcmp(c, "status") || !strcmp(c, "st")) { cmd_status(); return 0; }
     else if (!strcmp(c, "d") || !strcmp(c, "diff")) { cmd_diff(a, n); return 0; }
@@ -2186,6 +2230,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "push")) rc = cmd_push(a, n);
     else if (!strcmp(c, "pull")) rc = cmd_pull(a, n);
     else if (!strcmp(c, "sync")) return cmd_sync(a, n);
+    else if (!strcmp(c, "reflog")) return cmd_reflog(a, n);
     else if (!strcmp(c, "plugin") || !strcmp(c, "plugins")) return cmd_plugin(a, n);
     else if (plug_exists(c)) return plug_run(c, n, a);
     else if (!strcmp(c, "grep")) return cmd_grep(a, n);

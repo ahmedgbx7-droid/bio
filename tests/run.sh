@@ -206,12 +206,24 @@ t_sync_divergence() {          # A2: a real divergence is reported once; --prefe
 # the second teammate keeps new tests in tests/team2.sh (defines t_* functions and sets EXTRA_TESTS="t_a t_b") so run.sh never conflicts
 [ -f "$(dirname "$0")/team2.sh" ] && . "$(dirname "$0")/team2.sh"
 
+t_reflog() {                   # A6: every ref move is logged, bio reflog shows it, tidy keeps what the last 90 days point at
+  fresh; echo a > f; "$BIO" save one >/dev/null; echo b > f; "$BIO" save two >/dev/null
+  "$BIO" sw -c tmp >/dev/null; echo c > f; "$BIO" save three >/dev/null; cid=$(cat .bio/refs/tmp)
+  "$BIO" sw main >/dev/null; "$BIO" br -D tmp >/dev/null
+  [ "$("$BIO" reflog all | grep -c ' save ')" -ge 3 ]; says 'ref:main -> ref:tmp' "$BIO" reflog
+  grep -q " tmp $cid -" .bio/reflog          # the delete is logged with the old id
+  find .bio/obj -type f -exec touch -d '40 days ago' {} +
+  "$BIO" tidy -y >/dev/null; [ -e ".bio/obj/${cid:0:2}/${cid:2}" ]
+  rm -f .bio/LAST_SAVE .bio/UNDO; sed -i "s/^[0-9]* /1000000 /" .bio/reflog; "$BIO" tidy -y >/dev/null; [ ! -e ".bio/obj/${cid:0:2}/${cid:2}" ]
+  says '0 problem' "$BIO" verify
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence $EXTRA_TESTS; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog $EXTRA_TESTS; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"
