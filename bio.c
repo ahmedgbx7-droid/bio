@@ -1633,6 +1633,13 @@ static int save_impl(const char *msg, int quiet) {
             if (hrc) { run("git reset -q >/dev/null 2>&1"); fprintf(stderr, "bio: not saved - the commit-msg hook rejected the message\n"); save_rc = 1; return 0; }
             char *nm = readline(".git/COMMIT_EDITMSG"); if (nm && *nm) m = nm;
         }
+        /* hooks (formatters, plugins) may have changed files: look again, so the commit holds what is on disk now */
+        { Man w2 = {0}; scan_all(&w2, 1); Chg *c2; int d = mdiff(&w, &w2, &c2);
+          if (d) {
+              w = w2; nc = mdiff(&h, &w, &c);
+              if (!opt_force && !secrets_ok(&w, c2, d)) { save_rc = 1; save_blocked = 1; return 0; }
+              if (!nc && !mh && !gm) { if (!quiet) puts("nothing to save: everything is already saved"); return 0; }
+          } }
     }
     Buf tb = {0}; mser(&w, &tb); char t[65]; put(tb.d, tb.n, t);
     char *par[2]; int np = 0; if (hc) par[np++] = hc; if (mh) par[np++] = mh; if (gm) par[np++] = gm;

@@ -218,12 +218,20 @@ t_reflog() {                   # A6: every ref move is logged, bio reflog shows 
   says '0 problem' "$BIO" verify
 }
 
+t_hook_changes_in_commit() {   # B1: a pre-commit formatter's changes are part of the commit and nothing is left unsaved
+  fresh; echo x > g; "$BIO" save first >/dev/null
+  printf '#!/bin/sh\nsed -i "s/foo/FOO/" f\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
+  echo foo > f; "$BIO" save two >/dev/null; [ "$(cat f)" = FOO ]
+  says 'everything saved' "$BIO" s
+  rm f; "$BIO" undo f >/dev/null; [ "$(cat f)" = FOO ]
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog $EXTRA_TESTS; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog t_hook_changes_in_commit $EXTRA_TESTS; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"
