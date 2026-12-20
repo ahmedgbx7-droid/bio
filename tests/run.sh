@@ -174,12 +174,21 @@ t_restore_keeps_backup() {     # A4: restore must not destroy unsaved work (it i
   [ -s .bio/UNDO ]
 }
 
+t_branch_delete() {            # A5: -d refuses unmerged work, -D forces, and a deleted branch stays deleted even if git packed it
+  fresh; echo a > f; "$BIO" save one >/dev/null
+  "$BIO" sw -c u >/dev/null; echo b > g; "$BIO" save two >/dev/null; "$BIO" sw main >/dev/null
+  must_fail "$BIO" br -d u >/dev/null 2>&1; "$BIO" br -D u >/dev/null; must_fail "$BIO" br -d u >/dev/null 2>&1
+  mkdir "$T/pk" && cd "$T/pk"; git init -q; echo x > x; git add -A; git commit -qm base; git branch feat; git pack-refs --all
+  "$BIO" make >/dev/null; "$BIO" br | grep -q feat; "$BIO" br -d feat >/dev/null
+  must_fail git rev-parse --verify -q refs/heads/feat; "$BIO" s >/dev/null; ! "$BIO" br | grep -q feat
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"

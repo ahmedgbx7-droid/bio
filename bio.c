@@ -1784,11 +1784,20 @@ static int cmd_log(char **a, int n) {
 }
 static int cmd_branch(char **a, int n) {
     if (!n) { load_refs(); char *cb = cur_branch(); for (int i = 0; i < nrefs; i++) printf("%c %s\n", cb && !strcmp(cb, refs[i].name) ? '*' : ' ', refs[i].name); if (!nrefs) puts("no branches yet (save something first)"); return 0; }
-    if (!strcmp(a[0], "-d") && n > 1) {
+    if ((!strcmp(a[0], "-d") || !strcmp(a[0], "-D")) && n > 1) {
+        int force = a[0][1] == 'D';
         char *cb = cur_branch(); if (cb && !strcmp(cb, a[1])) die("cannot delete the branch you are on");
-        if (!ref_get(a[1])) die("no branch '%s'", a[1]);
+        char *tip = ref_get(a[1]); if (!tip) die("no branch '%s'", a[1]);
+        if (!force) {
+            char *hc = head_commit();
+            if (!hc || !is_anc(tip, hc)) die("branch '%s' has work that is not merged into the current branch. Merge it first, or delete it anyway with:  bio br -D %s", a[1], a[1]);
+        }
         char *p = fmt(".bio/refs/%s", a[1]); unlink(p); free(p);
-        p = fmt(".git/refs/heads/%s", a[1]); unlink(p); printf("deleted branch %s\n", a[1]); return 0;
+        if (isdir(".git") && have_git()) {   /* update-ref also removes it from packed-refs, so it cannot come back */
+            char *q = shq(a[1]); run("git update-ref -d refs/heads/%s >/dev/null 2>&1", q); free(q);
+        }
+        p = fmt(".git/refs/heads/%s", a[1]); unlink(p); free(p);
+        printf("deleted branch %s (it was at %.8s)\n", a[1], tip); return 0;
     }
     if (!valid_name(a[0])) die("bad branch name");
     if (ref_get(a[0])) die("branch '%s' already exists", a[0]);
