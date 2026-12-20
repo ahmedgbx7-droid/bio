@@ -76,6 +76,7 @@ static char *rd(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL;
     Buf b = {0}; char t[65536]; size_t n;
     while ((n = fread(t, 1, sizeof t, f)) > 0) bp(&b, t, n);
+    if (ferror(f)) { fclose(f); free(b.d); errno = EIO; return NULL; }
     fclose(f);
     if (!b.d) { b.d = xm(1); b.d[0] = 0; }
     if (len) *len = b.n;
@@ -711,8 +712,11 @@ static void cache_save(void) {
     for (int i = 0; i < ncc_old; i++) free(cc_old[i].p);
     free(cc_new); free(cc_old); cc_new = cc_old = NULL; ncc_new = ncc_old = ccap_new = 0;
 }
+/* anything scan() cannot read is collected here; the save is aborted (an unreadable file must never be recorded as deleted) */
+static Buf scan_bad;
+static void scan_fail(const char *path, int err) { if (err == ENOENT) return; bf(&scan_bad, "  %s  (%s)\n", path, strerror(err)); }
 static void scan(Man *m, const char *dir, int store) {
-    DIR *D = opendir(dir[0] ? dir : "."); if (!D) return;
+    DIR *D = opendir(dir[0] ? dir : "."); if (!D) { scan_fail(dir[0] ? dir : ".", errno); return; }
     int mark = npat;
     { char *gi = dir[0] ? fmt("%s/.gitignore", dir) : xs(".gitignore"); add_pat_file(gi, dir); free(gi); }
     struct dirent *e;
@@ -721,7 +725,7 @@ static void scan(Man *m, const char *dir, int store) {
         if (!strcmp(nm, ".") || !strcmp(nm, "..") || !strcmp(nm, ".bio") || !strcmp(nm, ".git") || !strncmp(nm, ".bio-tmp-", 9)) continue;
         char *rel = dir[0] ? fmt("%s/%s", dir, nm) : xs(nm);
         struct stat st;
-        if (lstat(rel, &st)) { free(rel); continue; }
+        if (lstat(rel, &st)) { scan_fail(rel, errno); free(rel); continue; }
         int isd = S_ISDIR(st.st_mode);
         int tracked = trk && (isd ? (has_tracked_under(rel) || mfind(trk, rel) != NULL) : mfind(trk, rel) != NULL);
         if (!tracked && ignored(rel, isd)) { free(rel); continue; }
@@ -739,14 +743,17 @@ static void scan(Man *m, const char *dir, int store) {
         else if (S_ISLNK(st.st_mode)) {
             char t[PATH_MAX]; ssize_t n = readlink(rel, t, sizeof t - 1);
             if (n >= 0) { if (store) put(t, n, h); else hashhex(t, n, h); madd(m, rel, 120000, h); }
+            else scan_fail(rel, errno);
         } else if (S_ISREG(st.st_mode)) {
             int mode = (st.st_mode & 0100) ? 100755 : 100644; const char *ch = cache_get(rel, &st); char op[200];
             if (ch && (!store || (obj_path(ch, op), exists(op)))) { strcpy(h, ch); madd(m, rel, mode, h); cache_note(rel, &st, h, 1); }
             else if (st.st_size > (off_t)BIG_FILE) {
                 if (put_stream(rel, store, h)) { madd(m, rel, mode, h); cache_note(rel, &st, h, 0); }
+                else scan_fail(rel, errno ? errno : EIO);
             } else {
                 size_t n; char *d = rd(rel, &n);
                 if (d) { if (store) put(d, n, h); else hashhex(d, n, h); madd(m, rel, mode, h); cache_note(rel, &st, h, 0); free(d); }
+                else scan_fail(rel, errno ? errno : EIO);
             }
         }
         free(rel);
@@ -756,7 +763,13 @@ static void scan(Man *m, const char *dir, int store) {
 }
 static void scan_all(Man *m, int store) {
     Man hm = {0}; mload(head_commit(), &hm); trk = &hm;
-    cache_load(); scan(m, "", store); cache_save(); trk = NULL; msort(m);
+    cache_load(); scan_bad.n = 0; scan(m, "", store); cache_save(); trk = NULL;
+    if (scan_bad.n) {
+        fprintf(stderr, "bio: stopped - these files or folders cannot be read, so they would have been recorded as deleted:\n%.*s"
+                        "Fix the permissions, or add them to .gitignore, then try again.\n", (int)scan_bad.n, scan_bad.d);
+        exit(1);
+    }
+    msort(m);
     int add = 0;   /* submodule folders that are not checked out keep their saved commit */
     for (int i = 0; i < hm.n; i++) if (hm.e[i].mode == 160000 && !mfind(m, hm.e[i].path)) {
         char *gp = fmt("%s/.git", hm.e[i].path); int has = exists(gp); free(gp);

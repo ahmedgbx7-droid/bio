@@ -154,12 +154,22 @@ t_autosave_secrets_guard() {   # [sec] A1: the automatic save before sw/back/mer
   "$BIO" sw -f other >/dev/null; "$BIO" sw main >/dev/null
 }
 
+t_unreadable_not_deleted() {   # A3: a file or folder bio cannot read stops the save instead of being saved as deleted
+  [ "$(id -u)" = 0 ] && return 0
+  fresh; echo a > f; mkdir d; echo b > d/g; mkdir e; echo c > e/h; "$BIO" save one >/dev/null
+  before=$(cat .bio/refs/main)
+  chmod 000 d/g; chmod 000 e
+  must_fail "$BIO" save two >/dev/null 2>&1; says 'd/g' "$BIO" save two; says 'e' "$BIO" s
+  [ "$(cat .bio/refs/main)" = "$before" ]
+  chmod 755 e; chmod 644 d/g; says 'everything saved' "$BIO" s
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard; do
+         t_autosave_secrets_guard t_unreadable_not_deleted; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"
