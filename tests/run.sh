@@ -164,12 +164,22 @@ t_unreadable_not_deleted() {   # A3: a file or folder bio cannot read stops the 
   chmod 755 e; chmod 644 d/g; says 'everything saved' "$BIO" s
 }
 
+t_restore_keeps_backup() {     # A4: restore must not destroy unsaved work (it is backed up and can be restored)
+  fresh; echo v1 > f; "$BIO" save one >/dev/null; echo v2 > f; "$BIO" save two >/dev/null
+  id1=$("$BIO" l | tail -1 | cut -c1-8)
+  echo mine-unsaved > f
+  o=$("$BIO" restore "$id1" f); [ "$(cat f)" = v1 ]
+  bk=$(echo "$o" | sed -n 's/.*backed up as \([0-9a-f]*\).*/\1/p'); [ -n "$bk" ]
+  "$BIO" restore "$bk" f >/dev/null; [ "$(cat f)" = mine-unsaved ]
+  [ -s .bio/UNDO ]
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"

@@ -1678,12 +1678,21 @@ static int cmd_show(char **a, int n) {
     for (int i = 0; i < k; i++) printf("  %c  %s\n", ch[i].c, ch[i].p);
     printf("%d file%s changed\n", k, k == 1 ? "" : "s"); return 0;
 }
+static void undo_push(const char *id);
 static int cmd_restore(char **a, int n) {
     if (n < 2) die("usage: bio restore <version> <file>...   (get files back from an older version)");
     char t[65]; if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
     Man m = {0}; mload(t, &m); int bad = 0;
+    /* restore overwrites files: first keep everything that is not saved yet, like bio undo does */
+    { Man h = {0}, w = {0}; Chg *c; char *hc = head_commit(); mload(hc, &h); scan_all(&w, 1);
+      if (mdiff(&h, &w, &c)) {
+          Buf tb = {0}; mser(&w, &tb); char bt[65], bk[65]; put(tb.d, tb.n, bt);
+          char *par[1] = {hc}; mkcommit(bt, par, hc ? 1 : 0, "backup before restore", bk); undo_push(bk);
+          printf("your unsaved work is backed up as %.8s (get a file back with: bio restore %.8s <file>)\n", bk, bk);
+      } }
     for (int i = 1; i < n; i++) {
         char *p = rel_to_root(a[i]); size_t l = strlen(p); while (l > 1 && p[l - 1] == '/') p[--l] = 0; int hit = 0;
+        if (!safe_rel(p)) { fprintf(stderr, "bio: not touching '%s'\n", a[i]); bad = 1; continue; }
         for (int k = 0; k < m.n; k++)
             if (!strcmp(m.e[k].path, p) || (!strncmp(m.e[k].path, p, l) && m.e[k].path[l] == '/')) { write_ent(&m.e[k]); hit = 1; printf("restored %s\n", m.e[k].path); }
         if (!hit) { fprintf(stderr, "bio: '%s' is not in version %.8s\n", a[i], t); bad = 1; }
