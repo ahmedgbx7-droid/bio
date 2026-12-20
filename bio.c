@@ -1101,8 +1101,10 @@ static void sync_export(void) {
     }
     /* git must never write into bio's own folder (a repository could ship .bio/secrets-allow ...): keep it out of git's checkouts */
     if (have_git() && !exists(".git/info/sparse-checkout")) { mkpar(".git/info/sparse-checkout"); wrs(".git/info/sparse-checkout", "/*\n!/.bio/\n"); run("git config core.sparseCheckout true"); }
-    { char *ex = rd(".git/info/exclude", NULL);
-      if (!ex || !strstr(ex, ".bio/")) { Buf eb = {0}; if (ex) bs(&eb, ex); if (eb.n && eb.d[eb.n-1] != '\n') bs(&eb, "\n"); bs(&eb, ".bio/\n"); wr(".git/info/exclude", eb.d, eb.n, 0644); } }
+    { char *ex = rd(".git/info/exclude", NULL); Buf eb = {0}; int ch = 0; if (ex) bs(&eb, ex);
+      static const char *want[] = {".bio/", ".bio-tmp-*", NULL};
+      for (int i = 0; want[i]; i++) if (!ex || !strstr(ex, want[i])) { if (eb.n && eb.d[eb.n-1] != '\n') bs(&eb, "\n"); bs(&eb, want[i]); bs(&eb, "\n"); ch = 1; }
+      if (ch) wr(".git/info/exclude", eb.d, eb.n, 0644); }
     load_refs(); int changed = 0;
     for (int i = 0; i < nrefs; i++) {
         int skip = 0; for (int k = 0; k < nskips; k++) if (!strcmp(skips[k], refs[i].name)) skip = 1;
@@ -1789,8 +1791,10 @@ static int cmd_reflog(char **a, int n) {
     }
     free(ls); return 0;
 }
+static long clean_stale(int rm);
 static int cmd_tidy(char **a, int n) {
     int yes = n && (!strcmp(a[0], "-y") || !strcmp(a[0], "--yes"));
+    { long st = clean_stale(yes); if (st) printf(yes ? "removed %ld stale temporary file%s\n" : "%ld stale temporary file%s can be removed (bio tidy -y)\n", st, st == 1 ? "" : "s"); }
     Set roots = {0}, commits = {0}, keep = {0};
     load_refs(); for (int i = 0; i < nrefs; i++) sadd(&roots, refs[i].h);
     char *hc = head_commit(); if (hc) sadd(&roots, hc);
@@ -1835,7 +1839,31 @@ static int cmd_tidy(char **a, int n) {
                 drop ? "Remove them with:  bio tidy -y\n" : "");
     return 0;
 }
+/* ---- stale temp files: .bio-tmp-* next to files, .bio/obj/.tmp-PID and .imp-PID. Removed once they are over an hour old
+ * (and, for the PID ones, the process is gone). Run by tidy and verify. ---- */
+static int pid_alive(long pid) { return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+static long stale_n;
+static void stale_walk(const char *dir, int rm) {
+    DIR *D = opendir(dir[0] ? dir : "."); if (!D) return;
+    struct dirent *e; time_t now = time(NULL);
+    while ((e = readdir(D))) {
+        const char *nm = e->d_name; if (!strcmp(nm, ".") || !strcmp(nm, "..") || !strcmp(nm, ".git")) continue;
+        char *p = dir[0] ? fmt("%s/%s", dir, nm) : xs(nm); struct stat st;
+        if (lstat(p, &st)) { free(p); continue; }
+        if (S_ISDIR(st.st_mode)) stale_walk(p, rm);
+        else if (now - st.st_mtime > 3600) {
+            int stale = 0;
+            if (!strncmp(nm, ".bio-tmp-", 9)) stale = 1;
+            else if (!strncmp(dir, ".bio/obj", 8) && (!strncmp(nm, ".tmp-", 5) || !strncmp(nm, ".imp-", 5))) stale = !pid_alive(atol(nm + 5));
+            if (stale) { stale_n++; if (rm) unlink(p); }
+        }
+        free(p);
+    }
+    closedir(D);
+}
+static long clean_stale(int rm) { stale_n = 0; stale_walk("", rm); return stale_n; }
 static int cmd_verify(void) {
+    { long st = clean_stale(1); if (st) printf("removed %ld stale temporary file%s\n", st, st == 1 ? "" : "s"); }
     DIR *D = opendir(".bio/obj"); if (!D) die("no objects folder"); long ok = 0, bad = 0; struct dirent *e;
     while ((e = readdir(D))) {
         if (strlen(e->d_name) != 2 || e->d_name[0] == '.') continue;
