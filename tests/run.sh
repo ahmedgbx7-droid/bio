@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# bio test suite.   usage:  tests/run.sh [path-to-bio]      (make test does this)
+# Every security fix has a regression test here; the ones marked [sec] must keep failing for a vulnerable bio.
+BIO=${1:-./bio}
+BIO=$(cd "$(dirname "$BIO")" && pwd)/$(basename "$BIO")
+[ -x "$BIO" ] || { echo "no bio binary at $BIO (run: make)"; exit 2; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+export HOME=$T/home TMPDIR=$T/tmp BIO_EXTENSIONS=$T/ext ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1
+export GIT_CONFIG_GLOBAL=$T/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+mkdir -p "$HOME" "$TMPDIR"
+git config --global user.name Tester; git config --global user.email t@test.example
+git config --global init.defaultBranch main
+
+t() { local name=$1; shift; ( set -e; "$@" ) >"$T/out" 2>&1; local rc=$?
+      if [ $rc = 0 ]; then echo "ok   $name"; else echo "FAIL $name (exit $rc)"; sed 's/^/     | /' "$T/out" | head -20; fi; }
+must_fail() { if "$@"; then echo "should have failed: $*"; return 1; fi; }
+fresh() { cd "$(mktemp -d "$T/w.XXXXXX")"; "$BIO" make >/dev/null; "$BIO" who Tester t@test.example >/dev/null; }
+# run a command and look for text in what it prints (stdout + stderr)
+says() { local pat=$1; shift; local o; o=$("$@" 2>&1) || true; echo "$o" | grep -q -- "$pat" || { echo "expected '$pat' in: $o"; return 1; }; }
+
+# ------------------------------------------------------------------ everyday use
+t_basic() {
+  fresh; echo one > a.txt; mkdir sub; echo two > sub/b.txt
+  "$BIO" save first >/dev/null; says 'everything saved' "$BIO" s
+  echo changed > a.txt; says 'M  a.txt' "$BIO" s
+  "$BIO" save second >/dev/null; [ "$("$BIO" l | wc -l)" -eq 2 ]
+  id=$("$BIO" l | tail -1 | cut -c1-8); "$BIO" restore "$id" a.txt >/dev/null; [ "$(cat a.txt)" = one ]
+  says '0 problem' "$BIO" verify
+}
+t_undo_from_subfolder() {   # undo used to treat paths as relative to the repository root
+  fresh; mkdir sub; echo x > sub/f; "$BIO" save a >/dev/null; echo changed > sub/f
+  ( cd sub && "$BIO" undo f >/dev/null ); [ "$(cat sub/f)" = x ]
+}
+t_branches_and_merge() {
+  fresh; printf 'a\nb\nc\n' > f; "$BIO" save base >/dev/null
+  "$BIO" sw -c other >/dev/null; printf 'a\nB-other\nc\n' > f; "$BIO" save other >/dev/null
+  "$BIO" sw main >/dev/null; printf 'a\nB-main\nc\n' > f; "$BIO" save main >/dev/null
+  must_fail "$BIO" merge other >/dev/null; grep -q '<<<<<<<' f
+  printf 'a\nfixed\nc\n' > f; "$BIO" save merged >/dev/null; says 'everything saved' "$BIO" s
+}
+t_diff_odd_filename() {      # [sec] a file called -x must not be read as an option by diff
+  fresh; echo a > ./-x; "$BIO" save one >/dev/null; echo b > ./-x; says '^+b' "$BIO" d
+}
+t_branch_names() {           # [sec] names that git or bio cannot handle are refused
+  fresh; echo a > f; "$BIO" save one >/dev/null
+  for bad in 'a..b' 'x.lock' 'a@{b' '.hidden' 'trailing.' '-opt' 'a//b'; do must_fail "$BIO" br "$bad" >/dev/null 2>&1; done
+  "$BIO" br good/name >/dev/null
+}
+t_import_many_branches() {   # an import used to stop after the first new branch (nested strtok)
+  mkdir src; cd src; git init -q; echo base > base.txt; git add -A; git commit -qm base
+  for b in b1 b2 b3; do git checkout -q -b $b main; echo $b > $b.txt; git add -A; git commit -qm $b; done; git checkout -q main
+  "$BIO" make >/dev/null; [ "$("$BIO" br | wc -l)" -eq 4 ]
+}
+
+# ------------------------------------------------------------------ secrets guard
+t_secrets_name()  { fresh; echo 'KEY=1' > .env; must_fail "$BIO" save s >/dev/null 2>&1; "$BIO" save -f s >/dev/null; }
+t_secrets_token() { fresh; echo 'eyJhbGciOiJIUzI1NiIsInR5cCI6.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV' > t.txt; must_fail "$BIO" save j >/dev/null 2>&1; }
+t_secrets_no_false_hit() {   # "task-" is not an "sk-" key
+  fresh; echo 'see task-manager-configuration-handler-service-registry for details' > notes.txt; "$BIO" save ok >/dev/null
+}
+
+# ------------------------------------------------------------------ security regressions
+mkzip() { python3 - "$@" <<'EOF'
+import sys, zipfile, tarfile, io
+kind, out = sys.argv[1], sys.argv[2]
+if kind == 'gitconfig':          # a .git/config that runs a program when git touches the folder
+    z = zipfile.ZipFile(out, 'w'); marker = sys.argv[3]
+    z.writestr('hello.txt', 'hi\n'); z.writestr('.git/HEAD', 'ref: refs/heads/main\n')
+    z.writestr('.git/config', '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch ' + marker + '\n')
+    z.writestr('.git/objects/info/.keep', ''); z.writestr('.git/refs/heads/.keep', '')
+    z.writestr('.bio/secrets-allow', '*\n'); z.close()
+elif kind == 'symlink':
+    z = zipfile.ZipFile(out, 'w'); zi = zipfile.ZipInfo('link'); zi.external_attr = 0o120777 << 16
+    z.writestr(zi, '/etc'); z.writestr('ok.txt', 'x'); z.close()
+elif kind == 'traversal':
+    z = zipfile.ZipFile(out, 'w'); z.writestr('../escaped.txt', 'x'); z.close()
+elif kind == 'tartraversal':
+    tf = tarfile.open(out, 'w:gz'); ti = tarfile.TarInfo('../escaped.txt'); ti.size = 1; tf.addfile(ti, io.BytesIO(b'x')); tf.close()
+EOF
+}
+t_zip_cannot_run_programs() {  # [sec] bio clone of a .zip with a hostile .git/config must not run anything
+  mkzip gitconfig evil.zip "$T/PWNED"; "$BIO" clone ./evil.zip out >/dev/null 2>&1
+  [ ! -e "$T/PWNED" ]; [ ! -e out/.bio/secrets-allow ]; [ -f out/hello.txt ]
+}
+t_zip_links_refused()      { mkzip symlink l.zip; must_fail "$BIO" clone ./l.zip out >/dev/null 2>&1; [ ! -e out ]; }
+t_zip_traversal_refused()  { mkdir deep; cd deep; mkzip traversal p.zip; must_fail "$BIO" clone ./p.zip out >/dev/null 2>&1; [ ! -e ../escaped.txt ]; }
+t_tar_traversal_refused()  { mkdir deep; cd deep; mkzip tartraversal p.tar.gz; must_fail "$BIO" clone ./p.tar.gz out >/dev/null 2>&1; [ ! -e ../escaped.txt ]; }
+t_clone_option_injection() {   # [sec] an address that looks like an option is refused
+  must_fail "$BIO" clone '--upload-pack=touch PWNED2' >/dev/null 2>&1; [ ! -e PWNED2 ]
+  fresh; echo a > f; "$BIO" save one >/dev/null; must_fail "$BIO" link '-oProxyCommand=touch PWNED3' >/dev/null 2>&1; [ ! -e PWNED3 ]
+}
+t_planted_temp_link() {        # [sec] a repository cannot ship a link named like bio's temp files (bio used to write through it)
+  mkdir src; cd src; git init -q; echo victim > ../victim; ln -s "$PWD/../victim" .bio-tmp-1-file; echo hi > file
+  git add -A; git commit -qm x; cd ..
+  says 'ignoring unsafe path' "$BIO" clone ./src out
+  ( cd out && echo more >> file && "$BIO" save more >/dev/null ); [ "$(cat victim)" = victim ]
+}
+mkstore() { python3 - <<'EOF'
+import hashlib, os
+def put(data):
+    h = hashlib.sha256(data).hexdigest(); p = '.bio/obj/%s/%s' % (h[:2], h[2:])
+    os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data); return h
+tree = put(b"100644 " + b"a" * 200 + b" evil.txt\n100644 " + b"b" * 64 + b" ../../x\n160000 " + b"c" * 64 + b" sub\n")
+c = put(("tree %s\nauthor T <t@t> 1 +0000\ncommitter T <t@t> 1 +0000\n\nevil\n" % tree).encode())
+os.makedirs('.bio/refs', exist_ok=True); open('.bio/refs/main', 'w').write(c + "\n")
+EOF
+}
+t_hostile_store() {            # [sec] a store with consistent hashes but hostile entries: no crash, entries ignored
+  fresh; mkstore; says 'ignoring damaged entry' "$BIO" s; "$BIO" undo >/dev/null 2>&1 || true; [ ! -e ../x ]
+}
+t_tampered_object() {          # [sec] an object that no longer matches its name is refused
+  fresh; echo data > f; "$BIO" save one >/dev/null
+  c=$(cat .bio/refs/main); tr=$(grep '^tree ' ".bio/obj/${c:0:2}/${c:2}" | cut -c6-)
+  chmod u+w ".bio/obj/${tr:0:2}/${tr:2}"; echo junk >> ".bio/obj/${tr:0:2}/${tr:2}"
+  must_fail "$BIO" s >/dev/null 2>&1; says 'damaged' "$BIO" verify
+}
+t_identity_cannot_forge_headers() {  # [sec] a name with a line break must not add commit header lines
+  fresh; "$BIO" who $'Evil\nauthor Z <z@z> 1 +0000' mail@x.y >/dev/null; echo a > f; "$BIO" save m >/dev/null
+  c=$(cat .bio/refs/main); [ "$(grep -c '^author ' ".bio/obj/${c:0:2}/${c:2}")" -eq 1 ]
+}
+t_plugin_folder_permissions() {      # [sec] bio loads code from the extensions folder: it must be yours alone
+  fresh; mkdir "$T/open-ext"; chmod 777 "$T/open-ext"
+  BIO_EXTENSIONS=$T/open-ext must_fail "$BIO" plugin new hello >/dev/null 2>&1
+}
+t_hostile_gitignore_is_fast() {      # [sec] a pattern full of * must not freeze bio
+  fresh; printf '%s\n' '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b' > .gitignore; head -c 3000 /dev/zero | tr '\0' a > aaaa; echo x > ok
+  timeout 20 "$BIO" save s >/dev/null
+}
+t_long_history_export() {            # [sec] exporting a long history used to recurse once per commit
+  [ -n "$BIO_FAST" ] && return 0
+  mkdir src; cd src; git init -q
+  python3 - <<'EOF' | git fast-import --quiet
+import sys
+for i in range(1, 601):
+    sys.stdout.write("commit refs/heads/main\nmark :%d\ncommitter T <t@t> %d +0000\ndata 2\nc\n" % (i, 1600000000 + i))
+    if i > 1: sys.stdout.write("from :%d\n" % (i - 1))
+    sys.stdout.write("M 100644 inline f\ndata %d\n%d\n\n" % (len(str(i)), i))
+EOF
+  git checkout -q -f main; "$BIO" make >/dev/null; rm -rf .git .bio/map/b2g .bio/map/g2b; mkdir -p .bio/map/b2g .bio/map/g2b
+  ( ulimit -s 512; "$BIO" sync >/dev/null ); [ "$(git rev-list --count HEAD)" -eq 600 ]
+}
+
+# ------------------------------------------------------------------ group A (data loss and security)
+t_autosave_secrets_guard() {   # [sec] A1: the automatic save before sw/back/merge/push/pull obeys the secrets guard
+  fresh; echo base > f; "$BIO" save one >/dev/null; "$BIO" br other >/dev/null
+  echo 'KEY=1' > .env
+  must_fail "$BIO" sw other >/dev/null 2>&1; says 'possible secrets' "$BIO" sw other
+  must_fail "$BIO" back >/dev/null 2>&1
+  must_fail "$BIO" merge other >/dev/null 2>&1
+  [ "$(cat .bio/refs/main)" = "$(cat .bio/refs/other)" ]            # nothing was saved behind our back
+  git init -q --bare "$T/srv.git"; "$BIO" link "$T/srv.git" >/dev/null
+  must_fail "$BIO" push >/dev/null 2>&1
+  [ -z "$(git --git-dir="$T/srv.git" for-each-ref)" ]               # nothing reached the server
+  "$BIO" sw -f other >/dev/null; "$BIO" sw main >/dev/null
+}
+
+for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
+         t_secrets_name t_secrets_token t_secrets_no_false_hit \
+         t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
+         t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
+         t_hostile_gitignore_is_fast t_long_history_export \
+         t_autosave_secrets_guard; do
+  [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
+  mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
+done | tee "$T/results"
+bad=$(grep -c '^FAIL' "$T/results"); n=$(grep -c -E '^(ok|FAIL)' "$T/results")
+echo; echo "$((n - bad))/$n passed"; [ "$bad" = 0 ]

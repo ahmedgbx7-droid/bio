@@ -1,4 +1,4 @@
-/* bio - simple version control that speaks git.  v0.2
+/* bio - simple version control that speaks git.  v0.3
  *
  * bio is its own tool: its own store (.bio/), its own SHA-256 snapshots, its own
  * short commands.  A built-in bridge translates to/from git, so the same folder
@@ -26,7 +26,7 @@
 #include <signal.h>
 #include <fcntl.h>
 
-#define VERSION "0.2"
+#define VERSION "0.3"
 #define PF(a, b) __attribute__((format(printf, a, b)))
 #define BIG_FILE (4u << 20)   /* files bigger than this are streamed, never loaded whole */
 
@@ -83,11 +83,17 @@ static char *rd(const char *path, size_t *len) {
 }
 /* atomic: write a temp file next to the target, flush it to disk, then rename over the target.
  * A crash or power cut leaves either the old file or the new one, never a half-written one. */
+/* the temp file lives next to the target and is made with mkstemp: O_EXCL, so it can never follow a link somebody planted, and its name cannot be guessed */
+static FILE *tmp_open(const char *path, char **tmp) {
+    const char *sl = strrchr(path, '/');
+    *tmp = sl ? fmt("%.*s/.bio-tmp-XXXXXX", (int)(sl - path), path) : xs(".bio-tmp-XXXXXX");
+    int fd = mkstemp(*tmp); if (fd < 0) die("cannot write %s", path);
+    FILE *f = fdopen(fd, "wb"); if (!f) { close(fd); unlink(*tmp); die("cannot write %s", path); }
+    return f;
+}
 static void wr(const char *path, const void *d, size_t n, int mode) {
     mkpar(path);
-    const char *sl = strrchr(path, '/');
-    char *tmp = sl ? fmt("%.*s/.bio-tmp-%ld-%s", (int)(sl - path), path, (long)getpid(), sl + 1) : fmt(".bio-tmp-%ld-%s", (long)getpid(), path);
-    FILE *f = fopen(tmp, "wb"); if (!f) die("cannot write %s", path);
+    char *tmp; FILE *f = tmp_open(path, &tmp);
     if (n && fwrite(d, 1, n, f) != n) { fclose(f); unlink(tmp); die("write failed for %s (disk full?)", path); }
     int inside = !strncmp(path, ".bio/", 5);          /* bio's own store is always flushed; working files are not (speed) */
     if (fflush(f) != 0 || (inside && fsync(fileno(f)) != 0)) { fclose(f); unlink(tmp); die("write failed for %s", path); }
@@ -100,9 +106,8 @@ static void wrs(const char *path, const char *s) { wr(path, s, strlen(s), 0644);
 /* same as wr(), but the data comes from another file and is copied in chunks (big files never sit in memory) */
 static void copy_atomic(const char *src, const char *path, int mode) {
     mkpar(path);
-    const char *sl = strrchr(path, '/');
-    char *tmp = sl ? fmt("%.*s/.bio-tmp-%ld-%s", (int)(sl - path), path, (long)getpid(), sl + 1) : fmt(".bio-tmp-%ld-%s", (long)getpid(), path);
-    FILE *f = fopen(src, "rb"), *o = fopen(tmp, "wb"); if (!f || !o) die("cannot write %s", path);
+    char *tmp; FILE *o = tmp_open(path, &tmp);
+    FILE *f = fopen(src, "rb"); if (!f) { fclose(o); unlink(tmp); die("cannot read %s", src); }
     static char cbuf[65536]; size_t n;
     while ((n = fread(cbuf, 1, sizeof cbuf, f)) > 0)
         if (fwrite(cbuf, 1, n, o) != n) { fclose(f); fclose(o); unlink(tmp); die("write failed for %s (disk full?)", path); }
@@ -218,6 +223,10 @@ static void tohex(const uint8_t *o, int n, char *out) {
 static int hexval(int c) { return isdigit(c) ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
 static void hex2raw(const char *h, uint8_t *o, int n) { for (int i = 0; i < n; i++) o[i] = hexval(h[2*i]) * 16 + hexval(h[2*i+1]); }
 static void hashhex(const void *d, size_t n, char h[65]) { uint8_t o[32]; sha256(d, n, o); tohex(o, 32, h); }
+/* every id read from a file or from git is checked with these before it is used in a path, a buffer or a command */
+static int hex_len(const char *s, size_t want) { if (strlen(s) != want) return 0; for (; *s; s++) if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f'))) return 0; return 1; }
+static int is_id(const char *s) { return s && hex_len(s, 64); }
+static int is_sha1(const char *s);
 typedef struct { uint32_t h[8]; uint8_t b[64]; size_t bl; uint64_t n; } S256;
 static void s256_init(S256 *s) {
     static const uint32_t i0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
@@ -271,14 +280,21 @@ PF(1, 2) static int run(const char *f, ...) {
 static void trim(char *s) { size_t n = strlen(s); while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ')) s[--n] = 0; }
 
 /* ================= object store ================= */
-static void obj_path(const char *h, char *out) { sprintf(out, ".bio/obj/%.2s/%s", h, h + 2); }
+/* out must hold 200 bytes. A malformed id never reaches the path: it becomes a name that does not exist. */
+static void obj_path(const char *h, char *out) {
+    if (!is_id(h)) { snprintf(out, 200, ".bio/obj/invalid-id"); return; }
+    snprintf(out, 200, ".bio/obj/%.2s/%s", h, h + 2);
+}
 static void put(const void *d, size_t n, char h[65]) {
     hashhex(d, n, h); char p[200]; obj_path(h, p);
     if (!exists(p)) wr(p, d, n, 0444);
 }
 static char *get(const char *h, size_t *n) {
-    char p[200]; obj_path(h, p); char *d = rd(p, n);
-    if (!d) die("missing object %s (damaged repository?)", h);
+    char p[200]; size_t tn; if (!n) n = &tn;
+    obj_path(h, p); char *d = rd(p, n);
+    if (!d) die("missing object %.64s (damaged repository?)", h);
+    char got[65]; hashhex(d, *n, got);
+    if (strcmp(got, h)) die("object %.64s is damaged (check with: bio verify)", h);
     return d;
 }
 /* hash a file without loading it; with store=1 it is also saved as an object in the same pass. returns 0 when it cannot be read */
@@ -305,13 +321,18 @@ static int put_stream(const char *path, int store, char h[65]) {
     }
     return !bad;
 }
+/* the id maps hold bio ids (64 hex) and git ids (40 hex): b2g maps 64 -> 40, g2b maps 40 -> 64; anything else is ignored */
 static int map_get(const char *dir, const char *k, char *out) {
+    int b2g = !strcmp(dir, "b2g");
+    if (!hex_len(k, b2g ? 64 : 40)) return 0;
     char *p = fmt(".bio/map/%s/%s", dir, k); char *r = readline(p); free(p);
     if (!r) return 0;
-    size_t l = strlen(r); if (l > 64) l = 64;
-    memcpy(out, r, l); out[l] = 0; free(r); return 1;
+    if (!hex_len(r, b2g ? 40 : 64)) { free(r); return 0; }
+    memcpy(out, r, strlen(r) + 1); free(r); return 1;
 }
 static void map_set(const char *dir, const char *k, const char *v) {
+    int b2g = !strcmp(dir, "b2g");
+    if (!hex_len(k, b2g ? 64 : 40) || !hex_len(v, b2g ? 40 : 64)) return;
     char *p = fmt(".bio/map/%s/%s", dir, k); char *s = fmt("%s\n", v); wrs(p, s); free(p); free(s);
 }
 static void map_pair(const char *bio, const char *gitsha) { map_set("b2g", bio, gitsha); map_set("g2b", gitsha, bio); }
@@ -328,7 +349,7 @@ static int sadd(Set *s, const char *k) {
     }
     unsigned i = hstr(k) & (s->c - 1);
     while (s->used[i]) { if (!strcmp(s->k[i], k)) return 0; i = (i + 1) & (s->c - 1); }
-    s->used[i] = 1; strcpy(s->k[i], k); s->n++; return 1;
+    s->used[i] = 1; snprintf(s->k[i], 65, "%s", k); s->n++; return 1;
 }
 static int shas(Set *s, const char *k) {
     if (!s->c) return 0;
@@ -348,6 +369,7 @@ static int safe_rel(const char *p) {
         const char *e = strchr(s, '/'); size_t l = e ? (size_t)(e - s) : strlen(s);
         if (!l || (l == 1 && s[0] == '.') || (l == 2 && s[0] == '.' && s[1] == '.')) return 0;
         if (l == 4 && (!strncasecmp(s, ".bio", 4) || !strncasecmp(s, ".git", 4))) return 0;
+        if (l >= 9 && !strncmp(s, ".bio-tmp-", 9)) return 0;      /* bio's own temp files: a repository must never ship one */
         if (!e) break;
         s = e + 1;
     }
@@ -356,8 +378,12 @@ static int safe_rel(const char *p) {
 static int unsafe_seen;
 static void madd(Man *m, const char *path, int mode, const char *h) {
     if (!safe_rel(path)) { if (unsafe_seen++ < 5) fprintf(stderr, "bio: ignoring unsafe path '%s' (it points into .bio/.git or uses '..')\n", path); return; }
+    if (!(mode == 100644 || mode == 100755 || mode == 120000 || mode == 160000) || !(mode == 160000 ? is_sha1(h) : is_id(h))) {
+        if (unsafe_seen++ < 5) fprintf(stderr, "bio: ignoring damaged entry '%s'\n", path);
+        return;
+    }
     if (m->n == m->c) { m->c = m->c ? m->c * 2 : 64; m->e = xr(m->e, m->c * sizeof(Ent)); }
-    m->e[m->n].path = xs(path); m->e[m->n].mode = mode; strcpy(m->e[m->n].h, h); m->n++;
+    m->e[m->n].path = xs(path); m->e[m->n].mode = mode; memcpy(m->e[m->n].h, h, strlen(h) + 1); m->n++;
 }
 static int ecmp(const void *a, const void *b) { return strcmp(((const Ent *)a)->path, ((const Ent *)b)->path); }
 static void msort(Man *m) { if (m->n) qsort(m->e, m->n, sizeof(Ent), ecmp); }
@@ -389,7 +415,8 @@ static void unesc(char *s) {
     *o = 0;
 }
 static void mparse(char *d, Man *m) {
-    for (char *l = strtok(d, "\n"); l; l = strtok(NULL, "\n")) {
+    char *sv;
+    for (char *l = strtok_r(d, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) {
         char *sp = strchr(l, ' '); if (!sp) continue;
         char *h = sp + 1, *sp2 = strchr(h, ' '); if (!sp2) continue;
         *sp2 = 0; unesc(sp2 + 1); madd(m, sp2 + 1, atoi(l), h);
@@ -420,14 +447,15 @@ static void rcm(const char *h, Cm *c) {
     while (*p && *p != '\n') {
         char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
         size_t l = e - p;
-        if (!strncmp(p, "tree ", 5) && l >= 69) memcpy(c->tree, p + 5, 64);
-        else if (!strncmp(p, "parent ", 7) && l >= 71 && c->np < 16) memcpy(c->par[c->np++], p + 7, 64);
+        if (!strncmp(p, "tree ", 5) && l >= 69) { char t[65]; memcpy(t, p + 5, 64); t[64] = 0; if (is_id(t)) memcpy(c->tree, t, 65); }
+        else if (!strncmp(p, "parent ", 7) && l >= 71 && c->np < 16) { char t[65]; memcpy(t, p + 7, 64); t[64] = 0; if (is_id(t)) memcpy(c->par[c->np++], t, 65); }
         else if (!strncmp(p, "author ", 7)) { c->author = xm(l); memcpy(c->author, p + 7, l - 7); c->author[l - 7] = 0; }
         else if (!strncmp(p, "committer ", 10)) { c->committer = xm(l); memcpy(c->committer, p + 10, l - 10); c->committer[l - 10] = 0; }
         p = *e ? e + 1 : e;
     }
     if (*p == '\n') p++;
     c->msg = xs(p);
+    if (!c->author) c->author = xs("bio user <bio@localhost> 0 +0000");
     if (c->author) {
         char *t = xs(c->author), *s = strrchr(t, ' ');
         if (s) { *s = 0; s = strrchr(t, ' '); if (s) c->ts = atol(s + 1); }
@@ -440,6 +468,8 @@ static void mload(const char *commit, Man *m) {
     Cm c; rcm(commit, &c); mload_tree(c.tree, m);
 }
 static const char *home_dir(void);
+/* names and e-mails end up in commit headers: no line breaks, control characters or < > (they could forge extra header lines) */
+static char *clean_ident(const char *s) { char *r = xs(s), *o = r; for (const char *p = s; *p; p++) if ((unsigned char)*p >= 32 && *p != '<' && *p != '>') *o++ = *p; *o = 0; return r; }
 static char *ident(void) {
     static char *id; if (id) return id;
     const char *h = home_dir(); char *p = fmt("%s/.bioconfig", h ? h : "."), *nm = NULL, *em = NULL;
@@ -450,11 +480,11 @@ static char *ident(void) {
         trim(x); trim(y); if (*x && *y) { nm = x; em = y; }
     }
     if (!nm || !*nm) { nm = "bio user"; em = "bio@localhost"; }
-    id = fmt("%s <%s>", nm, em); return id;
+    id = fmt("%s <%s>", clean_ident(nm), clean_ident(em)); return id;
 }
 static char *who_line(int committer) {
     const char *n = getenv(committer ? "GIT_COMMITTER_NAME" : "GIT_AUTHOR_NAME"), *e = getenv(committer ? "GIT_COMMITTER_EMAIL" : "GIT_AUTHOR_EMAIL");
-    if (n && e && *n && *e) return fmt("%s <%s>", n, e);
+    if (n && e && *n && *e) return fmt("%s <%s>", clean_ident(n), clean_ident(e));
     return ident();
 }
 static void tzstr(char out[16]) {
@@ -470,21 +500,28 @@ static void mkcommit(const char *tree, char **par, int np, const char *msg, char
 
 /* ================= refs & HEAD ================= */
 static int valid_name(const char *s) {
-    if (!*s || s[0] == '-' || s[0] == '/' || s[strlen(s) - 1] == '/' || strstr(s, "..") || strstr(s, "//")) return 0;
+    size_t sl = strlen(s);
+    if (!sl || sl > 200 || s[0] == '-' || s[0] == '/' || s[0] == '.' || s[sl - 1] == '/' || s[sl - 1] == '.' || strstr(s, "..") || strstr(s, "//") ||
+        strstr(s, "/.") || strstr(s, "@{") || !strcmp(s, "@") || (sl > 5 && !strcmp(s + sl - 5, ".lock"))) return 0;
     for (; *s; s++) if ((unsigned char)*s < 33 || strchr("~^:?*[\\", *s)) return 0;
     return 1;
 }
 static char *ref_get(const char *name) {
     if (!valid_name(name)) return NULL;
-    char *p = fmt(".bio/refs/%s", name), *r = readline(p); free(p); return r;
+    char *p = fmt(".bio/refs/%s", name), *r = readline(p); free(p);
+    if (r && !is_id(r)) r = NULL;
+    return r;
 }
-static void ref_set(const char *name, const char *h) { char *p = fmt(".bio/refs/%s", name), *s = fmt("%s\n", h); wrs(p, s); free(p); free(s); }
+static void ref_set(const char *name, const char *h) {
+    if (!valid_name(name) || !is_id(h)) die("bad branch name or version id");
+    char *p = fmt(".bio/refs/%s", name), *s = fmt("%s\n", h); wrs(p, s); free(p); free(s);
+}
 static char *head_raw(void) { return readline(".bio/HEAD"); }
-static char *cur_branch(void) { char *h = head_raw(); return (h && !strncmp(h, "ref: ", 5)) ? h + 5 : NULL; }
+static char *cur_branch(void) { char *h = head_raw(); return (h && !strncmp(h, "ref: ", 5) && valid_name(h + 5)) ? h + 5 : NULL; }
 static char *head_commit(void) {
     char *h = head_raw(); if (!h) return NULL;
     if (!strncmp(h, "ref: ", 5)) return ref_get(h + 5);
-    return h;
+    return is_id(h) ? h : NULL;
 }
 static void set_head_branch(const char *n) { char *s = fmt("ref: %s\n", n); wrs(".bio/HEAD", s); free(s); }
 static void set_head_commit(const char *h) { char *s = fmt("%s\n", h); wrs(".bio/HEAD", s); free(s); }
@@ -502,7 +539,7 @@ static void walk_refs(const char *rel) {
         if (isdir(p)) walk_refs(r);
         else {
             char *h = readline(p);
-            if (h && strlen(h) == 64) {
+            if (h && is_id(h)) {
                 if (nrefs == crefs) { crefs = crefs ? crefs * 2 : 16; refs = xr(refs, crefs * sizeof(Ref)); }
                 refs[nrefs].name = xs(r); strcpy(refs[nrefs].h, h); nrefs++;
             }
@@ -549,22 +586,24 @@ static Man *trk;                 /* files already saved: ignore rules never hide
 static int is_sha1(const char *s);
 
 /* glob with * ? [..] \x and ** (zero or more directories) */
-static int gm(const char *p, const char *s) {
+static long gm_budget;
+static int gm_rec(const char *p, const char *s) {
+    if (--gm_budget < 0) return 0;   /* a hostile pattern (many *) cannot make bio spin */
     while (*p) {
         if (p[0] == '*' && p[1] == '*') {
             if (p[2] == '/') {
                 const char *q = p + 3;
-                if (gm(q, s)) return 1;
-                for (const char *t = s; *t; t++) if (*t == '/' && gm(q, t + 1)) return 1;
+                if (gm_rec(q, s)) return 1;
+                for (const char *t = s; *t; t++) if (*t == '/' && gm_rec(q, t + 1)) return 1;
                 return 0;
             }
             if (!p[2]) return *s != 0;
             p += 2;
-            for (;;) { if (gm(p, s)) return 1; if (!*s) return 0; s++; }
+            for (;;) { if (gm_rec(p, s)) return 1; if (!*s) return 0; s++; }
         }
         if (*p == '*') {
             p++;
-            for (;;) { if (gm(p, s)) return 1; if (!*s || *s == '/') return 0; s++; }
+            for (;;) { if (gm_rec(p, s)) return 1; if (!*s || *s == '/') return 0; s++; }
         }
         if (*p == '?') { if (!*s || *s == '/') return 0; p++; s++; continue; }
         if (*p == '[') {
@@ -586,6 +625,7 @@ static int gm(const char *p, const char *s) {
     }
     return !*s;
 }
+static int gm(const char *p, const char *s) { gm_budget = 200000; return gm_rec(p, s); }
 static void add_pat(const char *line, const char *base) {
     char *l = xs(line); size_t n = strlen(l);
     while (n && (l[n-1] == '\r' || (l[n-1] == ' ' && (n < 2 || l[n-2] != '\\')))) l[--n] = 0;
@@ -792,6 +832,7 @@ static char *merge_base(const char *a, const char *b) {
 
 /* ================= git bridge: import ================= */
 static int import_blob(const char *g, char out[65]) {
+    if (!is_sha1(g)) return 0;
     if (map_get("g2b", g, out)) return 1;
     { size_t sl; char *sz = cap(&sl, "git cat-file -s %s 2>/dev/null", g); long long bytes = cap_rc == 0 ? atoll(sz) : -1; free(sz);
       if (bytes > (long long)BIG_FILE) {
@@ -812,7 +853,7 @@ static void import_one(const char *c) {
         char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
         size_t l = e - p;
         if (!strncmp(p, "tree ", 5) && l >= 45) { memcpy(tree, p + 5, 40); tree[40] = 0; }
-        else if (!strncmp(p, "parent ", 7) && l >= 47 && np < 16) { memcpy(par[np], p + 7, 40); par[np][40] = 0; np++; }
+        else if (!strncmp(p, "parent ", 7) && l >= 47 && np < 16) { memcpy(par[np], p + 7, 40); par[np][40] = 0; if (is_sha1(par[np])) np++; }
         else if (!strncmp(p, "author ", 7) && !author) { author = xm(l); memcpy(author, p + 7, l - 7); author[l - 7] = 0; }
         else if (!strncmp(p, "committer ", 10) && !committer) { committer = xm(l); memcpy(committer, p + 10, l - 10); committer[l - 10] = 0; }
         p = *e ? e + 1 : e;
@@ -847,16 +888,18 @@ static int import_rev(const char *sha) {
     if (map_get("g2b", sha, b)) return 1;
     char *l = cap(NULL, "git rev-list --reverse --topo-order %s 2>/dev/null", sha);
     if (cap_rc != 0) return 0;
-    for (char *s = strtok(l, "\n"); s; s = strtok(NULL, "\n")) if (is_sha1(s) && !map_get("g2b", s, b)) import_one(s);
+    char *sv; for (char *s = strtok_r(l, "\n", &sv); s; s = strtok_r(NULL, "\n", &sv)) if (is_sha1(s) && !map_get("g2b", s, b)) import_one(s);
     return map_get("g2b", sha, b);
 }
 static char *skips[64]; static int nskips;
 static void sync_import(void) {
     if (!isdir(".git") || !have_git() || exists(".bio/nosync")) return;
     char *o = cap(NULL, "git for-each-ref --format='%%(objectname) %%(refname)' refs/heads 2>/dev/null");
-    for (char *l = strtok(o, "\n"); l; l = strtok(NULL, "\n")) {
+    char *sv;
+    for (char *l = strtok_r(o, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) {
         if (strlen(l) < 52 || strncmp(l + 41, "refs/heads/", 11)) continue;
         l[40] = 0; const char *sha = l, *name = l + 52; char bt[65];
+        if (!is_sha1(sha) || !valid_name(name)) continue;
         if (!import_rev(sha) || !map_get("g2b", sha, bt)) continue;
         char *cur = ref_get(name);
         if (!cur) ref_set(name, bt);
@@ -935,7 +978,7 @@ static void tree_build(Ent *e, int n, size_t plen, char out[41]) {
     Buf t = {0}; int i = 0;
     while (i < n) {
         const char *name = e[i].path + plen, *sl = strchr(name, '/'); uint8_t raw[20]; char g[41];
-        if (!sl) { if (e[i].mode == 160000) strcpy(g, e[i].h); else bgit(e[i].h, g); hex2raw(g, raw, 20); bf(&t, "%d %s", e[i].mode, name); bp(&t, "", 1); bp(&t, raw, 20); i++; }
+        if (!sl) { if (e[i].mode == 160000) snprintf(g, 41, "%s", e[i].h); else bgit(e[i].h, g); hex2raw(g, raw, 20); bf(&t, "%d %s", e[i].mode, name); bp(&t, "", 1); bp(&t, raw, 20); i++; }
         else {
             size_t nl = sl - name; int j = i;
             while (j < n && !strncmp(e[j].path + plen, name, nl) && e[j].path[plen + nl] == '/') j++;
@@ -945,15 +988,31 @@ static void tree_build(Ent *e, int n, size_t plen, char out[41]) {
     }
     gwrite_obj("tree", t.d ? t.d : "", t.n, out); free(t.d);
 }
-static void export_commit(const char *h, char out[41]) {
-    if (map_get("b2g", h, out)) return;
+static void export_one(const char *h, char out[41]) {   /* all parents are already exported */
     Cm c; rcm(h, &c); char pg[16][41];
-    for (int i = 0; i < c.np; i++) export_commit(c.par[i], pg[i]);
+    for (int i = 0; i < c.np; i++) if (!map_get("b2g", c.par[i], pg[i])) die("internal error: parent %.8s was not exported", c.par[i]);
     Man m = {0}; mload_tree(c.tree, &m); char t[41]; tree_build(m.e, m.n, 0, t);
     Buf b = {0}; bf(&b, "tree %s\n", t);
     for (int i = 0; i < c.np; i++) bf(&b, "parent %s\n", pg[i]);
     bf(&b, "author %s\ncommitter %s\n\n%s", c.author, c.committer ? c.committer : c.author, c.msg);
     gwrite_obj("commit", b.d, b.n, out); map_pair(h, out);
+}
+/* walks the history with an explicit stack: a long history must not overflow the call stack */
+static void export_commit(const char *h, char out[41]) {
+    if (map_get("b2g", h, out)) return;
+    char (*st)[65] = xm(65); int n = 0, cap = 1; snprintf(st[n++], 65, "%s", h);
+    while (n) {
+        char g[41];
+        if (map_get("b2g", st[n - 1], g)) { n--; continue; }
+        Cm c; rcm(st[n - 1], &c); int pending = 0;
+        for (int i = 0; i < c.np; i++) if (!map_get("b2g", c.par[i], g)) {
+            if (n == cap) { cap *= 2; st = xr(st, (size_t)cap * 65); }
+            snprintf(st[n++], 65, "%s", c.par[i]); pending = 1;
+        }
+        if (!pending) { char o2[41]; export_one(st[n - 1], o2); n--; }
+    }
+    free(st);
+    if (!map_get("b2g", h, out)) die("internal error: %.8s was not exported", h);
 }
 static void sync_export(void) {
     if (exists(".bio/nosync")) return;
@@ -990,13 +1049,16 @@ static void sync_export(void) {
 
 /* ================= safety nets, git hooks, plugins ================= */
 static int opt_force, opt_nohook, opt_noplug, explicit_save, save_rc;
+static int guard_mode, save_blocked;   /* guard_mode: an autosave that must pass the same checks as bio save */
 static int save_impl(const char *msg, int quiet);
+static void autosave(const char *msg);
 
 /* ---- secrets guard ---- */
 static int name_is_secret(const char *rel) {
     const char *b = strrchr(rel, '/'); b = b ? b + 1 : rel;
     static const char *bad[] = {".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-                                "credentials.json", "service-account*.json", ".netrc", ".pgpass", "*.kdbx", NULL};
+                                "credentials.json", "service-account*.json", ".netrc", ".pgpass", "*.kdbx", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd",
+                                "*.ovpn", "*.tfstate", "*.p8", "kubeconfig", "secrets.yml", "secrets.yaml", NULL};
     static const char *safe[] = {"*.example", "*.sample", "*.template", "*.dist", "*.pub", NULL};
     for (int i = 0; safe[i]; i++) if (gm(safe[i], b)) return 0;
     for (int i = 0; bad[i]; i++) if (gm(bad[i], b)) return 1;
@@ -1008,7 +1070,11 @@ static const char *secret_content(const char *d) {
         {"gh[pousr]_[A-Za-z0-9]{36,}", "GitHub token", 0}, {"xox[abprs]-[A-Za-z0-9-]{10,}", "Slack token", 0},
         {"AIza[0-9A-Za-z_-]{35}", "Google API key", 0}, {"sk_live_[0-9a-zA-Z]{24,}", "Stripe live key", 0},
         {"[0-9]{8,10}:AA[A-Za-z0-9_-]{33}", "Telegram bot token", 0},
-        {"sk-(ant-|proj-)?[A-Za-z0-9_-]{32,}", "OpenAI/Anthropic API key", 0},
+        {"(^|[^A-Za-z0-9])sk-(ant-|proj-)?[A-Za-z0-9_-]{32,}", "OpenAI/Anthropic API key", 0},
+        {"glpat-[A-Za-z0-9_-]{20,}", "GitLab token", 0}, {"npm_[A-Za-z0-9]{36}", "npm token", 0}, {"hf_[A-Za-z0-9]{34,}", "Hugging Face token", 0},
+        {"SG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}", "SendGrid key", 0}, {"ya29\\.[0-9A-Za-z_-]{20,}", "Google OAuth token", 0},
+        {"eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}", "JWT", 0},
+        {"-----BEGIN PGP PRIVATE KEY BLOCK", "PGP private key", 0},
         {"(password|passwd|api_?key|secret)[[:space:]]*[=:][[:space:]]*[\"'][A-Za-z0-9_/+=.@!#$%^&*-]{8,}[\"']", "hard-coded password/key", 1},
         {NULL, NULL, 0}};
     for (int i = 0; rx[i].re; i++) {
@@ -1275,6 +1341,7 @@ static int plug_exists(const char *name) {
 }
 static void plug_header(void) {
     char *hp = fmt("%s/bio_plugin.h", ext_dir()); mkpar(hp); mkdir(ext_dir(), 0777);
+    { struct stat est; if (stat(ext_dir(), &est) == 0 && (est.st_uid != geteuid() || (est.st_mode & 022))) die("the extensions folder %s must belong to you and must not be writable by others (it holds code bio runs)", ext_dir()); }
     char *cur = rd(hp, NULL);
     if (!cur || strcmp(cur, PLUGIN_H)) wrs(hp, PLUGIN_H);
     free(cur); free(hp);
@@ -1429,7 +1496,11 @@ static void require_repo(void) {
     if (!getcwd(d, sizeof d)) die("cannot read current folder");
     for (;;) {
         char *p = fmt("%s/.bio", d); int ok = isdir(p); free(p);
-        if (ok) { strcpy(root, d); if (chdir(root)) die("cannot enter %s", root); return; }
+        if (ok) {
+            struct stat bst; char *bp2 = fmt("%s/.bio", d);
+            if (stat(bp2, &bst) == 0 && bst.st_uid != geteuid()) die("refusing to use %s: it belongs to another user", bp2);
+            free(bp2); strcpy(root, d); if (chdir(root)) die("cannot enter %s", root); return;
+        }
         char *s = strrchr(d, '/');
         if (!s || (s == d && d[1] == 0)) break;
         if (s == d) d[1] = 0; else *s = 0;
@@ -1470,10 +1541,12 @@ static int save_impl(const char *msg, int quiet) {
     Chg *c; int nc = mdiff(&h, &w, &c);
     if (!nc && !mh && !gm) { if (!quiet) puts("nothing to save: everything is already saved"); return 0; }
     char *m = (msg && *msg) ? xs(msg) : mh ? xs("finish merge") : gm ? xs("merge") : auto_msg(c, nc);
+    if (explicit_save || guard_mode) {
+        if (!lfs_ok(c, nc)) { save_rc = 1; save_blocked = 1; return 0; }
+        if (!opt_force && !secrets_ok(&w, c, nc)) { save_rc = 1; save_blocked = 1; return 0; }
+        if (!opt_noplug && !plug_hooks(0, NULL, m)) { save_rc = 1; save_blocked = 1; return 0; }
+    }
     if (explicit_save) {
-        if (!lfs_ok(c, nc)) { save_rc = 1; return 0; }
-        if (!opt_force && !secrets_ok(&w, c, nc)) { save_rc = 1; return 0; }
-        if (!opt_noplug && !plug_hooks(0, NULL, m)) { save_rc = 1; return 0; }
         if (!opt_nohook && isdir(".git") && have_git()) {
             run("git add -A >/dev/null 2>&1");
             int hrc = run_hook("pre-commit", NULL);
@@ -1494,6 +1567,24 @@ static int save_impl(const char *msg, int quiet) {
         if (!br) puts("note: you are not on a branch. Keep this with:  bio br <name>");
     }
     return 1;
+}
+/* the automatic save before push, pull, sw, merge and back: same secrets/LFS/plugin checks as bio save.
+ * If the check refuses, the command stops here and nothing is pushed, switched or merged. */
+static void autosave(const char *msg) {
+    guard_mode = 1; save_blocked = 0;
+    int r = save_impl(msg, 1);
+    guard_mode = 0;
+    if (save_blocked) die("stopped: your unsaved changes were not checked clean. Fix them, or override with -f (push/pull: --force-save)");
+    if (r) puts("(unsaved changes were saved first)");
+}
+/* -f / --force-save: take the override flag out of a command's arguments (push/pull only accept --force-save: -f there belongs to git) */
+static void take_force(char ***a, int *n, int allow_short) {
+    char **o = *a; int k = 0;
+    for (int i = 0; i < *n; i++) {
+        if (!strcmp(o[i], "--force-save") || (allow_short && !strcmp(o[i], "-f"))) { opt_force = 1; continue; }
+        o[k++] = o[i];
+    }
+    *n = k;
 }
 static int cmd_save(char **a, int n) {
     while (n && a[0][0] == '-' && a[0][1]) {
@@ -1546,9 +1637,9 @@ static int cmd_diff(char **av, int ac) {
         if (wv) { if (x) { size_t l; char *d = get(x->h, &l); nw = tmpwrite(d, l); } q = nw ? shq(nw) : xs("/dev/null"); }
         else q = shq(c[i].p);
         char *qo = old ? shq(old) : xs("/dev/null");
-        if (c[i].c == 'A') run("diff -u --label /dev/null --label %s /dev/null %s", qb, q);
-        else if (c[i].c == 'D') run("diff -u --label %s --label /dev/null %s /dev/null", qa, qo);
-        else run("diff -u --label %s --label %s %s %s", qa, qb, qo, q);
+        if (c[i].c == 'A') run("diff -u --label /dev/null --label %s -- /dev/null %s", qb, q);
+        else if (c[i].c == 'D') run("diff -u --label %s --label /dev/null -- %s /dev/null", qa, qo);
+        else run("diff -u --label %s --label %s -- %s %s", qa, qb, qo, q);
         if (old) unlink(old);
         if (nw) unlink(nw);
     }
@@ -1594,8 +1685,8 @@ static int cmd_tidy(char **a, int n) {
     load_refs(); for (int i = 0; i < nrefs; i++) sadd(&roots, refs[i].h);
     char *hc = head_commit(); if (hc) sadd(&roots, hc);
     static const char *one[] = {".bio/MERGE_HEAD", ".bio/LAST_SAVE", NULL};
-    for (int i = 0; one[i]; i++) { char *r = readline(one[i]); if (r && strlen(r) == 64) sadd(&roots, r); }
-    { char *u = rd(".bio/UNDO", NULL); if (u) for (char *l = strtok(u, "\n"); l; l = strtok(NULL, "\n")) if (strlen(l) == 64) sadd(&roots, l); }
+    for (int i = 0; one[i]; i++) { char *r = readline(one[i]); if (r && is_id(r)) sadd(&roots, r); }
+    { char *u = rd(".bio/UNDO", NULL), *sv; if (u) for (char *l = strtok_r(u, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) if (is_id(l)) sadd(&roots, l); }
     for (int i = 0; i < roots.c; i++) if (roots.used[i]) { char p[200]; obj_path(roots.k[i], p); if (exists(p)) ancestors(roots.k[i], &commits); }
     for (int i = 0; i < commits.c; i++) if (commits.used[i]) {
         Cm c; rcm(commits.k[i], &c); sadd(&keep, commits.k[i]); sadd(&keep, c.tree);
@@ -1684,6 +1775,7 @@ static int cmd_branch(char **a, int n) {
 }
 static void to_commit(const char *h) { Man m = {0}; mload(h, &m); restore_tree(&m); }
 static int cmd_switch(char **a, int n) {
+    take_force(&a, &n, 1);
     int create = 0; if (n && (!strcmp(a[0], "-c") || !strcmp(a[0], "-b"))) { create = 1; a++; n--; }
     if (!n) die("usage: bio sw [-c] <branch|id>");
     const char *name = a[0]; char *cb = cur_branch();
@@ -1704,20 +1796,21 @@ static int cmd_switch(char **a, int n) {
     }
     if (!resolve(name, t)) die("no branch or version called '%s'", name);
     if (cb && !strcmp(cb, name)) { puts("already there"); return 0; }
-    if (save_impl("autosave before switching", 1)) puts("(unsaved changes were saved first)");
+    autosave("autosave before switching");
     to_commit(t);
     char *r = ref_get(name);
     if (r) { set_head_branch(name); printf("on %s\n", name); } else { set_head_commit(t); printf("viewing %.8s (detached)\n", t); }
     return 0;
 }
 static int cmd_back(char **a, int n) {
+    take_force(&a, &n, 1);
     char *h = head_commit(); if (!h) die("nothing saved yet");
     char t[65]; strcpy(t, h);
     if (!n || (strlen(a[0]) <= 4 && atoi(a[0]) > 0 && !ref_get(a[0]))) {
         int k = n ? atoi(a[0]) : 1;
         while (k--) { Cm c; rcm(t, &c); if (!c.np) die("no older version"); strcpy(t, c.par[0]); }
     } else if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
-    if (save_impl("autosave before going back", 1)) puts("(unsaved changes were saved first)");
+    autosave("autosave before going back");
     to_commit(t); set_head_commit(t);
     printf("now viewing %.8s. Return with: bio sw <branch>\n", t); return 0;
 }
@@ -1744,9 +1837,10 @@ static int cmd_undo(char **a, int n) {
     char *par[1] = {hc}; mkcommit(t, par, hc ? 1 : 0, "undo backup", out); undo_push(out);
     if (!n) { restore_tree(&h); unlink(".bio/MERGE_HEAD"); }
     else for (int i = 0; i < n; i++) {
-        size_t l = strlen(a[i]); while (l > 1 && a[i][l-1] == '/') a[i][--l] = 0; int hit = 0;
-        for (int k = 0; k < h.n; k++) if (!strcmp(h.e[k].path, a[i]) || (!strncmp(h.e[k].path, a[i], l) && h.e[k].path[l] == '/')) { write_ent(&h.e[k]); hit = 1; }
-        if (!hit) { Man one = {0}; for (int k = 0; k < w.n; k++) if (strcmp(w.e[k].path, a[i])) madd(&one, w.e[k].path, w.e[k].mode, w.e[k].h); (void)one; unlink(a[i]); rmpar(a[i]); }
+        char *p = rel_to_root(a[i]); size_t l = strlen(p); while (l > 1 && p[l-1] == '/') p[--l] = 0; int hit = 0;
+        if (!safe_rel(p)) { fprintf(stderr, "bio: not touching '%s'\n", a[i]); continue; }
+        for (int k = 0; k < h.n; k++) if (!strcmp(h.e[k].path, p) || (!strncmp(h.e[k].path, p, l) && h.e[k].path[l] == '/')) { write_ent(&h.e[k]); hit = 1; }
+        if (!hit) { no_link_parents(p); unlink(p); rmpar(p); }
     }
     puts("undone. Changed your mind?  bio redo"); return 0;
 }
@@ -1759,11 +1853,12 @@ static int cmd_redo(void) {
 static int sameent(Ent *a, Ent *b) { if (!a || !b) return !a && !b; return !strcmp(a->h, b->h) && a->mode == b->mode; }
 static int pcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int cmd_merge(char **a, int n) {
+    take_force(&a, &n, 1);
     if (!n) die("usage: bio merge <branch>");
     char th[65]; if (!resolve(a[0], th)) die("no branch '%s'", a[0]);
     if (exists(".bio/MERGE_HEAD")) die("finish the current merge first (bio save) or cancel it (bio undo)");
     if (!head_commit()) die("nothing saved yet");
-    if (save_impl("autosave before merge", 1)) puts("(unsaved changes were saved first)");
+    autosave("autosave before merge");
     char *oh = head_commit();
     if (!strcmp(oh, th)) { puts("already up to date"); return 0; }
     char *base = merge_base(oh, th);
@@ -1780,7 +1875,7 @@ static int cmd_merge(char **a, int n) {
         if (i && !strcmp(names[i], names[i-1])) continue;
         const char *p = names[i]; Ent *eo = mfind(&o, p), *et = mfind(&t, p), *eb = mfind(&b, p);
         if (sameent(eo, et)) continue;
-        if (sameent(eo, eb)) { if (et) write_ent(et); else { unlink(p); rmpar(p); } continue; }
+        if (sameent(eo, eb)) { if (et) write_ent(et); else { no_link_parents(p); unlink(p); rmpar(p); } continue; }
         if (sameent(et, eb)) continue;
         if ((eo && eo->mode == 160000) || (et && et->mode == 160000)) { conflicts++; bf(&list, "  %s (submodule; kept yours)\n", p); continue; }
         if (!eo && et) { write_ent(et); conflicts++; bf(&list, "  %s (deleted here, changed there; kept their version)\n", p); continue; }
@@ -1791,17 +1886,17 @@ static int cmd_merge(char **a, int n) {
         if (have_git()) {
             char *fo = tmpwrite(od, lo), *ft = tmpwrite(td, lt), *fb = tmpwrite(bd, lb);
             size_t ml; char *mg = cap(&ml, "git merge-file -p -L yours -L base -L theirs %s %s %s 2>/dev/null", fo, fb, ft);
-            if (cap_rc >= 0 && cap_rc < 128) { wr(p, mg, ml, eo->mode == 100755 ? 0755 : 0644); ok = 1; if (cap_rc > 0) { conflicts++; bf(&list, "  %s\n", p); } }
+            if (cap_rc >= 0 && cap_rc < 128) { no_link_parents(p); wr(p, mg, ml, eo->mode == 100755 ? 0755 : 0644); ok = 1; if (cap_rc > 0) { conflicts++; bf(&list, "  %s\n", p); } }
             unlink(fo); unlink(ft); unlink(fb);
         }
         if (!ok) {
             Buf m = {0}; bs(&m, "<<<<<<< yours\n"); bp(&m, od, lo); if (lo && od[lo-1] != '\n') bs(&m, "\n");
             bs(&m, "=======\n"); bp(&m, td, lt); if (lt && td[lt-1] != '\n') bs(&m, "\n"); bs(&m, ">>>>>>> theirs\n");
-            wr(p, m.d, m.n, 0644); conflicts++; bf(&list, "  %s\n", p);
+            no_link_parents(p); wr(p, m.d, m.n, 0644); conflicts++; bf(&list, "  %s\n", p);
         }
     }
     if (conflicts) {
-        wrs(".bio/MERGE_HEAD", th); char *s = fmt("%s\n", th); wrs(".bio/MERGE_HEAD", s);
+        char *s = fmt("%s\n", th); wrs(".bio/MERGE_HEAD", s);
         printf("merge needs your help in %d file%s:\n%s", conflicts, conflicts == 1 ? "" : "s", list.d);
         puts("fix them, then run: bio save     (or give up: bio undo)"); return 1;
     }
@@ -1812,8 +1907,8 @@ static int cmd_merge(char **a, int n) {
 
 static int cmd_who(char **a, int n) {
     if (n < 2) { printf("you are: %s\n(set with: bio who <name> <email>)\n", ident()); return 0; }
-    const char *h = home_dir(); char *name = join(a, n - 1), *p = fmt("%s/.bioconfig", h ? h : ".");
-    char *s = fmt("%s\n%s\n", name, a[n-1]); wrs(p, s); printf("ok: %s <%s>\n", name, a[n-1]); return 0;
+    const char *h = home_dir(); char *name = clean_ident(join(a, n - 1)), *email = clean_ident(a[n-1]), *p = fmt("%s/.bioconfig", h ? h : ".");
+    char *s = fmt("%s\n%s\n", name, email); wrs(p, s); printf("ok: %s <%s>\n", name, email); return 0;
 }
 
 /* ---- remotes ---- */
@@ -1823,6 +1918,7 @@ static char *first_remote(void) {
 }
 static int cmd_link(char **a, int n) {
     if (!n) die("usage: bio link <server-url>");
+    if (a[0][0] == '-') die("bad address '%s'", a[0]);
     if (!have_git()) die("git is needed to talk to servers");
     sync_export();
     char *u = shq(a[0]);
@@ -1830,8 +1926,9 @@ static int cmd_link(char **a, int n) {
     printf("linked to %s\nNow: bio push\n", a[0]); return 0;
 }
 static int cmd_push(char **a, int n) {
+    take_force(&a, &n, 0);
     if (!have_git()) die("git is needed to talk to servers");
-    if (save_impl("autosave before push", 1)) puts("(unsaved changes were saved first)");
+    autosave("autosave before push");
     sync_export();
     char *rem = first_remote(); if (!rem) die("no server linked yet. Use:  bio link <url>");
     char *br = cur_branch(); if (!br) die("you are not on a branch");
@@ -1842,8 +1939,9 @@ static int cmd_push(char **a, int n) {
     return run("%s", cmd.d);
 }
 static int cmd_pull(char **a, int n) {
+    take_force(&a, &n, 0);
     if (!have_git()) die("git is needed to talk to servers");
-    if (save_impl("autosave before pull", 1)) puts("(unsaved changes were saved first)");
+    autosave("autosave before pull");
     sync_export();
     Buf cmd = {0}; bs(&cmd, "git pull --no-rebase --no-edit");
     for (int i = 0; i < n; i++) { char *q = shq(a[i]); bf(&cmd, " %s", q); }
@@ -1857,6 +1955,8 @@ static int ends(const char *s, const char *e) { size_t a = strlen(s), b = strlen
 static int cmd_clone(char **a, int n) {
     if (!n) die("usage: bio clone <git url | .zip/.tar.gz url | video url | folder> [name]");
     const char *url = a[0]; char *dest;
+    if (url[0] == '-') die("bad address '%s'", url);
+    if (n > 1 && a[1][0] == '-') die("bad folder name '%s'", a[1]);
     if (n > 1) dest = xs(a[1]);
     else {
         char *u = xs(url); size_t l = strlen(u); while (l > 1 && u[l-1] == '/') u[--l] = 0;
@@ -1870,24 +1970,36 @@ static int cmd_clone(char **a, int n) {
     int video = strstr(url, "youtube.com") || strstr(url, "youtu.be") || strstr(url, "vimeo.com") || strstr(url, "tiktok.com") ||
                 strstr(url, "twitter.com") || strstr(url, "x.com/") || ends(url, ".mp4") || ends(url, ".mkv") || ends(url, ".webm") || ends(url, ".mov");
     int web = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
-    char *uq = shq(url), *dq = shq(dest); int rc = 0, gitclone = 0;
+    char *uq = shq(url), *dq = shq(dest); int rc = 0, gitclone = 0, archive = 0, folder = 0;
     if (video) {
         const char *tool = run("command -v yt-dlp >/dev/null 2>&1") == 0 ? "yt-dlp" : run("command -v youtube-dl >/dev/null 2>&1") == 0 ? "youtube-dl" : NULL;
         if (!tool) die("video download needs yt-dlp:  pip install yt-dlp");
         mkdir(dest, 0777);
         char *tpl = fmt("%s/%%(title)s.%%(ext)s", dest), *tq = shq(tpl);
-        rc = run("%s -o %s %s", tool, tq, uq);
+        rc = run("%s -o %s -- %s", tool, tq, uq);
     } else if (ends(url, ".zip") || ends(url, ".tar.gz") || ends(url, ".tgz")) {
-        char *tmp = tmpwrite("", 0), *tq = shq(tmp);
-        if (web) rc = run("curl -fL --progress-bar -o %s %s || wget -O %s %s", tq, uq, tq, uq); else rc = run("cp %s %s", uq, tq);
-        if (!rc) { mkdir(dest, 0777); rc = ends(url, ".zip") ? run("unzip -q -o %s -d %s", tq, dq) : run("tar xzf %s -C %s", tq, dq); }
+        char *tmp = tmpwrite("", 0), *tq = shq(tmp); int zip = ends(url, ".zip"); archive = 1;
+        if (web) rc = run("curl -fL --proto '=http,https' --proto-redir '=http,https' --progress-bar -o %s -- %s || wget -O %s -- %s", tq, uq, tq, uq); else rc = run("cp -- %s %s", uq, tq);
+        /* an archive is untrusted: refuse links and paths that leave the folder (a .git/.bio it carries is dropped below: a .git/config can run programs) */
+        if (!rc) {
+            int bad_path = zip ? run("unzip -Z1 %s | grep -Eq '(^/|(^|/)\\.\\.(/|$))'", tq) == 0 : run("tar tzf %s | grep -Eq '(^/|(^|/)\\.\\.(/|$))'", tq) == 0;
+            if (bad_path) { unlink(tmp); die("the archive has paths that leave its folder; not extracting it"); }
+            int has_link = zip ? run("unzip -Z %s | grep -q '^l'", tq) == 0 : run("tar tvzf %s | grep -q '^[lh]'", tq) == 0;
+            if (has_link) { unlink(tmp); die("the archive contains links; extract it by hand if you trust it"); }
+        }
+        if (!rc) { mkdir(dest, 0777); rc = zip ? run("unzip -q -o %s -d %s", tq, dq) : run("tar xzf %s -C %s --no-same-owner --no-same-permissions", tq, dq); }
         unlink(tmp);
-    } else if (isdir(url) && !isdir(fmt("%s/.git", url)) && !(exists(fmt("%s/HEAD", url)) && isdir(fmt("%s/objects", url)))) rc = run("cp -a %s %s", uq, dq);
-    else { if (!have_git()) die("git is needed to clone git repositories"); rc = run("git clone %s %s", uq, dq); gitclone = 1; }
+    } else if (isdir(url) && !isdir(fmt("%s/.git", url)) && !(exists(fmt("%s/HEAD", url)) && isdir(fmt("%s/objects", url)))) { rc = run("cp -a -- %s %s", uq, dq); folder = 1; }
+    else { if (!have_git()) die("git is needed to clone git repositories"); rc = run("GIT_ALLOW_PROTOCOL=file:git:http:https:ssh git clone -- %s %s", uq, dq); gitclone = 1; }
     if (rc) die("download failed");
     if (chdir(dest)) die("cannot enter %s", dest);
     /* a git repository can ship a ".bio" folder (secrets-allow, nosync ...): that is never ours, so it goes before bio makes its own */
-    if (gitclone && isdir(".bio")) { fprintf(stderr, "bio: the repository contains a .bio folder; ignoring it\n"); run("rm -rf .bio"); }
+    if ((gitclone || archive) && exists(".bio")) { fprintf(stderr, "bio: the download contains a .bio folder; ignoring it\n"); run("rm -rf .bio"); }
+    if (archive && exists(".git")) { fprintf(stderr, "bio: the archive contains a .git folder; ignoring it (use git clone to get the history)\n"); run("rm -rf .git"); }
+    if (folder) {
+        struct stat ls; if (lstat(".bio", &ls) == 0 && S_ISLNK(ls.st_mode)) run("rm -f .bio");
+        if (isdir(".bio")) run("rm -rf .bio/secrets-allow .bio/nosync .bio/LOCK .bio/cache .bio/gitHEAD");
+    }
     if (!isdir(".bio")) { make_dirs(); }
     if (!getcwd(root, sizeof root)) die("cannot read folder");
     load_ignore(); sync_import();
