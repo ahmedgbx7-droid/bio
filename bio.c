@@ -1419,7 +1419,8 @@ static int plug_exists(const char *name) {
     char *p = fmt("%s/%s.c", ext_dir(), name); int ok = exists(p); free(p); return ok;
 }
 static void plug_header(void) {
-    char *hp = fmt("%s/bio_plugin.h", ext_dir()); mkpar(hp); mkdir(ext_dir(), 0777);
+    char *hp = fmt("%s/bio_plugin.h", ext_dir()); int existed = isdir(ext_dir()); mkpar(hp); mkdir(ext_dir(), 0777);
+    if (!existed) chmod(ext_dir(), 0700);   /* a folder we just made is ours alone, whatever the umask (002 makes it 0775) */
     { struct stat est; if (stat(ext_dir(), &est) == 0 && (est.st_uid != geteuid() || (est.st_mode & 022))) die("the extensions folder %s must belong to you and must not be writable by others (it holds code bio runs)", ext_dir()); }
     char *cur = rd(hp, NULL);
     if (!cur || strcmp(cur, PLUGIN_H)) wrs(hp, PLUGIN_H);
