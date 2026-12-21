@@ -25,6 +25,12 @@
 #include <pwd.h>
 #include <signal.h>
 #include <fcntl.h>
+#ifdef __has_include
+# if __has_include(<sys/file.h>) && !defined(BIO_NO_FLOCK)   /* -DBIO_NO_FLOCK tests the pid-file fallback */
+#  include <sys/file.h>
+#  define BIO_HAVE_FLOCK 1
+# endif
+#endif
 
 #define VERSION "0.3"
 #define PF(a, b) __attribute__((format(printf, a, b)))
@@ -507,8 +513,24 @@ static int valid_name(const char *s) {
     size_t sl = strlen(s);
     if (!sl || sl > 200 || s[0] == '-' || s[0] == '/' || s[0] == '.' || s[sl - 1] == '/' || s[sl - 1] == '.' || strstr(s, "..") || strstr(s, "//") ||
         strstr(s, "/.") || strstr(s, "@{") || !strcmp(s, "@") || (sl > 5 && !strcmp(s + sl - 5, ".lock"))) return 0;
-    for (; *s; s++) if ((unsigned char)*s < 33 || strchr("~^:?*[\\", *s)) return 0;
+    for (; *s; s++) if ((unsigned char)*s < 33 || (unsigned char)*s == 127 || strchr("~^:?*[\\", *s)) return 0;   /* space, control chars and DEL */
     return 1;
+}
+/* a branch is a file under .bio/refs, so "a" and "a/b" cannot both exist (a file cannot also be a folder).
+ * Returns the name of the branch in the way (a prefix of name, or name itself when branches called name/... exist), else NULL. */
+static char *ref_conflict(const char *name) {
+    char *p;
+    for (const char *sl = strchr(name, '/'); sl; sl = strchr(sl + 1, '/')) {
+        char *pre = fmt("%.*s", (int)(sl - name), name); p = fmt(".bio/refs/%s", pre);
+        struct stat st; if (!lstat(p, &st) && S_ISREG(st.st_mode)) { free(p); return pre; }
+        free(p); free(pre);
+    }
+    p = fmt(".bio/refs/%s", name); int d = isdir(p); free(p);
+    return d ? fmt("%s/...", name) : NULL;
+}
+static void ref_conflict_die(const char *name) {
+    char *c = ref_conflict(name);
+    if (c) die("cannot create branch '%s': '%s' is already a branch name in the way (a name cannot also be a folder of other names). Pick another name", name, c);
 }
 static char *ref_get(const char *name) {
     if (!valid_name(name)) return NULL;
@@ -975,6 +997,7 @@ static void sync_import_do(void) {
         if (!is_sha1(sha) || !valid_name(name)) continue;
         if (!import_rev(sha) || !map_get("g2b", sha, bt)) continue;
         char *cur = ref_get(name), rb[65], rg[41];
+        if (!cur && ref_conflict(name)) continue;        /* a git branch whose name clashes with a bio branch (a vs a/b) is left alone */
         int rec = synced_get(name, rb, rg);
         if (!cur) { ref_set(name, bt); synced_set(name, bt, sha); }
         else if (!strcmp(cur, bt)) { synced_set(name, bt, sha); div_clear(name); }
@@ -1511,10 +1534,24 @@ static int cmd_config(char **a, int n) {
     die("usage: bio config [extensions [<folder> | --reset]]");
     return 1;
 }
+/* names a new plugin may not take: bio's own commands (and their short forms) and the common git subcommands bio passes through */
+static int reserved_cmd(const char *x) {
+    static const char *const r[] = {
+        "help", "version", "who", "config", "make", "init", "clone", "save", "commit", "c", "s", "status", "st", "d", "diff", "show",
+        "restore", "verify", "tidy", "l", "log", "br", "branch", "sw", "switch", "checkout", "co", "back", "undo", "redo", "merge",
+        "link", "push", "pull", "sync", "reflog", "plugin", "plugins", "grep", "ignore", "amend",
+        "add", "rm", "mv", "reset", "rebase", "stash", "tag", "fetch", "remote", "cherry-pick", "revert", "bisect", "blame", "clean",
+        "describe", "gc", "fsck", "ls-files", "ls-tree", "cat-file", "rev-parse", "rev-list", "shortlog", "submodule", "worktree",
+        "apply", "am", "archive", "bundle", "format-patch", "notes", "prune", "update-ref", "whatchanged", "difftool", "mergetool",
+        "range-diff", "annotate", "sparse-checkout", "maintenance", "hash-object", "symbolic-ref", "for-each-ref", "name-rev", NULL };
+    for (int i = 0; r[i]; i++) if (!strcmp(x, r[i])) return 1;
+    return 0;
+}
 static int cmd_plugin(char **a, int n) {
     const char *sub = n ? a[0] : "list";
     if (!strcmp(sub, "new")) {
         if (n < 2 || !valid_plugin_name(a[1])) die("usage: bio plugin new <name>   (letters, digits, - and _)");
+        if (reserved_cmd(a[1])) die("'%s' is already a command (one of bio's own or a git command): pick another plugin name", a[1]);
         plug_header(); char *p = fmt("%s/%s.c", ext_dir(), a[1]);
         if (exists(p)) die("plugin '%s' already exists", a[1]);
         char *t = fmt(
@@ -1552,27 +1589,63 @@ static int cmd_plugin(char **a, int n) {
 }
 
 /* ================= commands ================= */
-/* one bio command at a time per folder: .bio/LOCK holds the pid of the running one */
-static char lockpath[PATH_MAX + 16]; static int lock_mine;
-static void lock_release(void) { if (lock_mine) { unlink(lockpath); lock_mine = 0; } }
-static void lock_signal(int sg) { if (lock_mine) unlink(lockpath); _exit(128 + sg); }
+/* one bio command at a time per folder.
+ * Preferred: flock() on .bio/LOCK. The system drops the lock when the process dies, so there is never a stale lock to clean up.
+ * Fallback (no flock, or a file system that refuses it): .bio/LOCK holds the pid of the running command. */
+static char lockpath[PATH_MAX + 16]; static int lock_mine;   /* 1: flock held, 2: pid file held */
+static void lock_release(void) { if (lock_mine == 2) unlink(lockpath); lock_mine = 0; }
+static void lock_signal(int sg) { if (lock_mine == 2) unlink(lockpath); _exit(128 + sg); }
+#ifdef BIO_HAVE_FLOCK
+/* 1 = taken, 0 = still busy after about 10 s, -1 = flock cannot be used here */
+static int lock_try_flock(void) {
+    int fd = open(lockpath, O_CREAT | O_RDWR, 0644); if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);   /* hooks and plugins must not keep the lock alive */
+    for (int tries = 0; tries < 100; tries++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            char b[32]; int l = snprintf(b, sizeof b, "%ld\n", (long)getpid());      /* only informational: the lock is the flock */
+            if (ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 && write(fd, b, l) < 0) {}
+            lock_mine = 1; return 1;                                                  /* fd stays open until the process ends */
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) { close(fd); return -1; }
+        usleep(100000);
+    }
+    close(fd); return 0;
+}
+#endif
+/* remove a lock whose owner is gone. Two commands that both see the same dead owner must not both delete and re-create:
+ * only the one holding the short-lived .reap guard may unlink, and only if the file still names that same dead pid. */
+static void lock_reap(long deadpid) {
+    char *g = fmt("%s.reap", lockpath); struct stat st;
+    int fd = open(g, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) { if (!stat(g, &st) && time(NULL) - st.st_mtime > 5) unlink(g); free(g); return; }   /* busy, or left by a crash: retry */
+    close(fd);
+    char *o = readline(lockpath);
+    if (o && atol(o) == deadpid && kill((pid_t)deadpid, 0) != 0 && errno == ESRCH) unlink(lockpath);
+    unlink(g); free(g);
+}
 static void lock_take(void) {
     if (getenv("BIO_LOCKED")) return;                 /* a git hook or plugin started by bio itself */
     snprintf(lockpath, sizeof lockpath, "%s/.bio/LOCK", root);
-    for (int tries = 0; tries < 100; tries++) {
+    int got = 0;
+#ifdef BIO_HAVE_FLOCK
+    int f = lock_try_flock();
+    if (f == 0) die("another bio command is running in this folder (wait for it to finish)");
+    got = f > 0;
+#endif
+    for (int tries = 0; !got && tries < 100; tries++) {
         int fd = open(lockpath, O_CREAT | O_EXCL | O_WRONLY, 0644);
         if (fd >= 0) {
             char b[32]; int l = snprintf(b, sizeof b, "%ld\n", (long)getpid()); if (write(fd, b, l) < 0) {} close(fd);
-            lock_mine = 1; atexit(lock_release); setenv("BIO_LOCKED", "1", 1);
-            signal(SIGINT, lock_signal); signal(SIGTERM, lock_signal); signal(SIGHUP, lock_signal);
-            return;
+            lock_mine = 2; got = 1; break;
         }
         char *o = readline(lockpath); long pid = o ? atol(o) : 0;
-        if (pid > 0 && kill((pid_t)pid, 0) != 0 && errno == ESRCH) { unlink(lockpath); continue; }   /* the owner is gone */
+        if (pid > 0 && kill((pid_t)pid, 0) != 0 && errno == ESRCH) { lock_reap(pid); continue; }   /* the owner is gone */
         if (!o && !exists(lockpath)) continue;
         usleep(100000);
     }
-    die("another bio command is running in this folder (if not, delete .bio/LOCK)");
+    if (!got) die("another bio command is running in this folder (if not, delete .bio/LOCK)");
+    atexit(lock_release); setenv("BIO_LOCKED", "1", 1);
+    signal(SIGINT, lock_signal); signal(SIGTERM, lock_signal); signal(SIGHUP, lock_signal);
 }
 static void require_repo(void) { 
     char d[PATH_MAX];
@@ -1682,6 +1755,8 @@ static int cmd_save(char **a, int n) {
         else if (!strcmp(a[0], "-n") || !strcmp(a[0], "--no-verify")) opt_nohook = 1;
         else if (!strcmp(a[0], "--no-plugins")) opt_noplug = 1;
         else if (!strcmp(a[0], "-m") && n > 1) { a++; n--; break; }
+        else if (!strcmp(a[0], "--")) { a++; n--; break; }   /* everything after -- is the message, even if it starts with - */
+        else die("unknown option '%s' for save (a message that starts with - goes after --: bio save -- \"-fix\")", a[0]);
         a++; n--;
     }
     char *msg = join(a, n); explicit_save = 1; unlink(".bio/LAST_SAVE");
@@ -1692,6 +1767,24 @@ static int cmd_save(char **a, int n) {
         char *id = readline(".bio/LAST_SAVE"); if (!opt_noplug) plug_hooks(1, id ? id : "", msg);
     }
     return save_rc;
+}
+/* status/diff/log: bio's own words are versions and numbers. Any other -flag is an error, unless this is a git folder:
+ * then the whole command goes to git (so `bio d --stat` or `bio log --oneline` just work). "--" ends the flags;
+ * what follows is taken as plain words. Returns when there is nothing to forward; the "--" itself is removed. */
+static void flags_or_git(const char *cmd, const char *gitsub, char ***a, int *n) {
+    char **o = *a;
+    for (int i = 0; i < *n; i++) {
+        if (!strcmp(o[i], "--")) { for (int j = i; j + 1 < *n; j++) o[j] = o[j + 1]; (*n)--; return; }
+        if (o[i][0] != '-' || !o[i][1]) continue;
+        if (!isdir(".git") || !have_git()) die("unknown option '%s' for %s (see: bio help)", o[i], cmd);
+        sync_export();
+        if (chdir(origcwd)) die("cannot go back to your folder");
+        Buf b = {0}; bf(&b, "git %s", gitsub);
+        for (int k = 0; k < *n; k++) { char *q = shq(o[k]); bf(&b, " %s", q); }
+        int rc = run("%s", b.d);
+        if (chdir(root)) die("cannot enter %s", root);
+        sync_import(); exit(rc);
+    }
 }
 static int cmd_status(void) {
     char *b = cur_branch(); Man h = {0}, w = {0}; Chg *c;
@@ -1708,7 +1801,25 @@ static char *tmpwrite(const char *d, size_t n) {
     if (n && write(fd, d, n) != (ssize_t)n) die("temp write failed");
     close(fd); return t;
 }
-static void fmtdate(long ts, char *out, size_t n) { time_t t = ts; strftime(out, n, "%Y-%m-%d %H:%M", localtime(&t)); }
+static void fmtdate(long ts, char *out, size_t n) {
+    time_t t = ts; struct tm tm;
+    if (!localtime_r(&t, &tm)) { snprintf(out, n, "%s", "(bad date)      "); return; }   /* a damaged timestamp must not crash a listing */
+    strftime(out, n, "%Y-%m-%d %H:%M", &tm);
+}
+/* the first w characters of s (UTF-8 code points, not bytes), padded with spaces to w characters. Never cuts a character in half;
+ * a broken byte sequence is shown as '?'. Used to keep columns straight for names in any script (Arabic, Chinese, ...). */
+static void pad_cp(const char *s, int w, char *out, size_t on) {
+    size_t o = 0; int cp = 0;
+    while (*s && cp < w) {
+        unsigned char c = (unsigned char)*s; int l = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0, ok = l > 0;
+        for (int i = 1; ok && i < l; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) ok = 0;   /* also stops at the end of the string */
+        if (!ok) { if (o + 2 > on) break; out[o++] = '?'; s++; cp++; continue; }
+        if (o + l + 1 > on) break;
+        memcpy(out + o, s, l); o += l; s += l; cp++;
+    }
+    while (cp < w && o + 1 < on) { out[o++] = ' '; cp++; }
+    out[o] = 0;
+}
 /* bio d            unsaved changes
  * bio d <a>        version a  ->  your files now
  * bio d <a> <b>    version a  ->  version b */
@@ -1896,12 +2007,13 @@ static int cmd_log(char **a, int n) {
     load_refs(); char *cb = cur_branch();
     while (h && lim--) {
         Cm c; rcm(h, &c); char d[32]; fmtdate(c.ts, d, sizeof d);
-        char nm[64] = ""; if (c.author) { snprintf(nm, sizeof nm, "%s", c.author); char *lt = strstr(nm, " <"); if (lt) *lt = 0; }
+        char nm[256] = "", col[64]; if (c.author) { snprintf(nm, sizeof nm, "%s", c.author); char *lt = strstr(nm, " <"); if (lt) *lt = 0; }
+        pad_cp(nm, 12, col, sizeof col);
         char *first = xs(c.msg); char *nl = strchr(first, '\n'); if (nl) *nl = 0;
         Buf dec = {0};
         for (int i = 0; i < nrefs; i++) if (!strcmp(refs[i].h, h)) { bs(&dec, dec.n ? ", " : " ("); bs(&dec, refs[i].name); if (cb && !strcmp(cb, refs[i].name)) bs(&dec, " *"); }
         if (dec.n) bs(&dec, ")");
-        printf("%.8s  %s  %-12.12s  %s%s\n", h, d, nm, first, dec.d ? dec.d : "");
+        printf("%.8s  %s  %s  %s%s\n", h, d, col, first, dec.d ? dec.d : "");
         h = c.np ? xs(c.par[0]) : NULL;
     }
     return 0;
@@ -1927,6 +2039,7 @@ static int cmd_branch(char **a, int n) {
     }
     if (!valid_name(a[0])) die("bad branch name");
     if (ref_get(a[0])) die("branch '%s' already exists", a[0]);
+    ref_conflict_die(a[0]);
     char *h = head_commit(); if (!h) die("save something first (bio save)");
     ref_set(a[0], h); printf("created branch %s (switch with: bio sw %s)\n", a[0], a[0]); return 0;
 }
@@ -1939,6 +2052,7 @@ static int cmd_switch(char **a, int n) {
     if (create) {
         if (!valid_name(name)) die("bad branch name");
         if (ref_get(name)) die("branch '%s' already exists", name);
+        ref_conflict_die(name);
         char *h = head_commit(); if (!h) die("save something first (bio save)");
         ref_set(name, h); set_head_branch(name); printf("on new branch %s\n", name); return 0;
     }
@@ -1959,14 +2073,26 @@ static int cmd_switch(char **a, int n) {
     if (r) { set_head_branch(name); printf("on %s\n", name); } else { set_head_commit(t); printf("viewing %.8s (detached)\n", t); }
     return 0;
 }
+/* bio back            one version older
+ * bio back ~N | -n N  N versions older
+ * bio back <id|name>  that version (an id made only of digits, like 1234, is an id, not a count)
+ * bio back N          (old habit) N versions older, but only when N is not the start of a real version id */
 static int cmd_back(char **a, int n) {
     take_force(&a, &n, 1);
     char *h = head_commit(); if (!h) die("nothing saved yet");
-    char t[65]; strcpy(t, h);
-    if (!n || (strlen(a[0]) <= 4 && atoi(a[0]) > 0 && !ref_get(a[0]))) {
-        int k = n ? atoi(a[0]) : 1;
-        while (k--) { Cm c; rcm(t, &c); if (!c.np) die("no older version"); strcpy(t, c.par[0]); }
-    } else if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
+    char t[65]; strcpy(t, h); int cnt = 0;
+    const char *num = NULL;
+    if (!n) cnt = 1;
+    else if (!strcmp(a[0], "-n")) { if (n < 2) die("bio back -n needs a number"); num = a[1]; }
+    else if (a[0][0] == '~' && a[0][1]) num = a[0] + 1;
+    if (num) { char *e; long k = strtol(num, &e, 10); if (*e || k < 1 || k > 1000000) die("'%s' is not a number of versions", num); cnt = (int)k; }
+    else if (n) {
+        int digits = a[0][0] != 0; for (const char *p = a[0]; *p; p++) if (*p < '0' || *p > '9') digits = 0;
+        if (resolve(a[0], t)) cnt = 0;
+        else if (digits && strlen(a[0]) <= 4 && atoi(a[0]) > 0) cnt = atoi(a[0]);
+        else die("cannot find '%s'", a[0]);
+    }
+    while (cnt-- > 0) { Cm c; rcm(t, &c); if (!c.np) die("no older version"); strcpy(t, c.par[0]); }
     autosave("autosave before going back");
     to_commit(t); set_head_commit(t);
     printf("now viewing %.8s. Return with: bio sw <branch>\n", t); return 0;
@@ -2215,7 +2341,7 @@ static void help(void) {
 "  bio l [n|all]            history\n\n"
 "UNDO\n"
 "  bio undo [files]         throw away unsaved changes (bio redo brings them back)\n"
-"  bio back [n|id]          go look at an older version (bio sw <branch> to return)\n"
+"  bio back [~n|id]         go look at an older version (bio sw <branch> to return)\n"
 "  bio reflog [n|all]       every move of a branch or HEAD (kept 90 days by bio tidy)\n\n"
 "BRANCHES\n"
 "  bio br [name]            list branches / make one      (bio br -d name = delete)\n"
@@ -2252,13 +2378,13 @@ int main(int argc, char **argv) {
     require_repo(); lock_take(); load_ignore(); sync_import();
     rl_action = c; int rc = 0;
     if (!strcmp(c, "save") || !strcmp(c, "commit") || !strcmp(c, "c")) rc = cmd_save(a, n);
-    else if (!strcmp(c, "s") || !strcmp(c, "status") || !strcmp(c, "st")) { cmd_status(); return 0; }
-    else if (!strcmp(c, "d") || !strcmp(c, "diff")) { cmd_diff(a, n); return 0; }
+    else if (!strcmp(c, "s") || !strcmp(c, "status") || !strcmp(c, "st")) { flags_or_git("status", "status", &a, &n); cmd_status(); return 0; }
+    else if (!strcmp(c, "d") || !strcmp(c, "diff")) { flags_or_git("diff", "diff", &a, &n); cmd_diff(a, n); return 0; }
     else if (!strcmp(c, "show")) { cmd_show(a, n); return 0; }
     else if (!strcmp(c, "restore")) rc = cmd_restore(a, n);
     else if (!strcmp(c, "verify")) return cmd_verify();
     else if (!strcmp(c, "tidy")) return cmd_tidy(a, n);
-    else if (!strcmp(c, "l") || !strcmp(c, "log")) { cmd_log(a, n); return 0; }
+    else if (!strcmp(c, "l") || !strcmp(c, "log")) { flags_or_git("log", "log", &a, &n); cmd_log(a, n); return 0; }
     else if (!strcmp(c, "br") || !strcmp(c, "branch")) rc = cmd_branch(a, n);
     else if (!strcmp(c, "sw") || !strcmp(c, "switch") || !strcmp(c, "checkout") || !strcmp(c, "co")) rc = cmd_switch(a, n);
     else if (!strcmp(c, "back")) rc = cmd_back(a, n);

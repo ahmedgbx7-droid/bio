@@ -47,7 +47,7 @@ bio l                     # history
 | | `bio tidy [-y]` | free space: remove saved data that nothing needs any more and is older than 14 days (`-y` does it; without it bio only shows what it would remove) |
 | | `bio l [n\|all]` | history |
 | Undo | `bio undo [files]` / `bio redo` | throw away unsaved changes / bring them back |
-| | `bio back [n\|id]` | look at an older version |
+| | `bio back [~n\|id]` | look at an older version |
 | Branches | `bio br [name]`, `bio sw [-c] <name\|id>`, `bio merge <branch>` | list/make, switch, merge |
 | Servers | `bio link <url>`, `bio push`, `bio pull` | connect and sync with any git server |
 | Other | `bio grep <text>`, `bio sync [on\|off]` | search; the `.git` mirror |
