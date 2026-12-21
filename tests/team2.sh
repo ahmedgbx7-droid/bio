@@ -1,4 +1,4 @@
-# Tests for the second half of the work. Sourced by run.sh: define t_* functions and add them to EXTRA_TESTS.
+# extra tests: define t_* functions and add them to EXTRA_TESTS (sourced by run.sh)
 EXTRA_TESTS="$EXTRA_TESTS t_flags_strict t_flags_forward_git"
 
 t_flags_strict() {           # B8: an unknown flag is an error instead of being silently dropped; -- ends the flags

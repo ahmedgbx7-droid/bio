@@ -255,12 +255,19 @@ t_file_modes_follow_umask() {  # B4: restored files get 0666/0777 minus umask; .
   done
 }
 
+t_big_files_diff_merge() {     # B5: diff and merge never load a file over BIG_FILE into memory
+  fresh; head -c 5000000 /dev/zero | tr '\0' a > big; echo >> big; echo s > small; "$BIO" save one >/dev/null; "$BIO" br other >/dev/null
+  echo yours >> big; echo more >> small; says 'big file changed: big' "$BIO" d; says '+more' "$BIO" d
+  "$BIO" save two >/dev/null; "$BIO" sw other >/dev/null; echo theirs >> big; "$BIO" save three >/dev/null; "$BIO" sw main >/dev/null
+  says 'big file changed on both sides' "$BIO" merge other
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog t_hook_changes_in_commit t_stale_temp_files t_plugin_umask_002 t_file_modes_follow_umask $EXTRA_TESTS; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog t_hook_changes_in_commit t_stale_temp_files t_plugin_umask_002 t_file_modes_follow_umask t_big_files_diff_merge $EXTRA_TESTS; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"
