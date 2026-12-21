@@ -1712,6 +1712,8 @@ static void fmtdate(long ts, char *out, size_t n) { time_t t = ts; strftime(out,
 /* bio d            unsaved changes
  * bio d <a>        version a  ->  your files now
  * bio d <a> <b>    version a  ->  version b */
+/* size of a stored version (stored whole, so the file size is the content size); -1 if it is not there */
+static long long obj_size(const char *id) { char op[200]; obj_path(id, op); struct stat s; return stat(op, &s) == 0 ? (long long)s.st_size : -1; }
 static int cmd_diff(char **av, int ac) {
     Man h = {0}, w = {0}; Chg *c; char t[65]; int wv = 0;
     if (ac >= 1) { if (!resolve(av[0], t)) die("cannot find '%s'", av[0]); mload(t, &h); } else mload(head_commit(), &h);
@@ -1721,6 +1723,11 @@ static int cmd_diff(char **av, int ac) {
     for (int i = 0; i < n; i++) {
         Ent *e = mfind(&h, c[i].p), *x = mfind(&w, c[i].p);
         if ((e && e->mode == 160000) || (x && x->mode == 160000)) { printf("submodule %s changed\n", c[i].p); continue; }
+        { /* big files are never loaded into memory or fed to diff: just say so */
+          long long so = e ? obj_size(e->h) : 0, sn = 0;
+          if (x) { if (wv) sn = obj_size(x->h); else { struct stat fs; sn = stat(c[i].p, &fs) == 0 ? (long long)fs.st_size : 0; } }
+          if (so > (long long)BIG_FILE || sn > (long long)BIG_FILE) {
+              printf("big file %s: %s (%lld -> %lld bytes)\n", c[i].c == 'A' ? "added" : c[i].c == 'D' ? "deleted" : "changed", c[i].p, so, sn); fflush(stdout); continue; } }
         char *la = fmt("a/%s", c[i].p), *lb = fmt("b/%s", c[i].p), *qa = shq(la), *qb = shq(lb); char *old = NULL, *nw = NULL;
         if (e) { size_t l; char *d = get(e->h, &l); old = tmpwrite(d, l); }
         char *q = NULL;
@@ -2037,6 +2044,8 @@ static int cmd_merge(char **a, int n) {
         if ((eo && eo->mode == 160000) || (et && et->mode == 160000)) { conflicts++; bf(&list, "  %s (submodule; kept yours)\n", p); continue; }
         if (!eo && et) { write_ent(et); conflicts++; bf(&list, "  %s (deleted here, changed there; kept their version)\n", p); continue; }
         if (eo && !et) { conflicts++; bf(&list, "  %s (changed here, deleted there; kept yours)\n", p); continue; }
+        if (obj_size(eo->h) > (long long)BIG_FILE || obj_size(et->h) > (long long)BIG_FILE || (eb && obj_size(eb->h) > (long long)BIG_FILE)) {
+            conflicts++; bf(&list, "  %s (big file changed on both sides; kept yours)\n", p); continue; }
         size_t lo, lt, lb = 0; char *od = get(eo->h, &lo), *td = get(et->h, &lt), *bd = eb ? get(eb->h, &lb) : xs("");
         if (memchr(od, 0, lo) || memchr(td, 0, lt)) { conflicts++; bf(&list, "  %s (binary; kept yours)\n", p); continue; }
         int ok = 0;
