@@ -243,12 +243,23 @@ t_plugin_umask_002() {         # B3: with umask 002 the new extensions folder is
   [ "$(stat -c %a "$T/new-ext")" = 700 ] && [ -f "$T/new-ext/hello.c" ]
 }
 
+t_file_modes_follow_umask() {  # B4: restored files get 0666/0777 minus umask; .bio itself is 0700
+  fresh; echo a > f; echo '#!/bin/sh' > x.sh; chmod +x x.sh; "$BIO" save one >/dev/null
+  [ "$(stat -c %a .bio)" = 700 ]
+  id=$("$BIO" l | head -1 | cut -c1-8)
+  for u in 022 002 077; do
+    rm -f f x.sh; ( umask $u; "$BIO" restore "$id" f x.sh >/dev/null )
+    case $u in 022) ef=644; ex=755;; 002) ef=664; ex=775;; 077) ef=600; ex=700;; esac
+    [ "$(stat -c %a f)" = $ef ] && [ "$(stat -c %a x.sh)" = $ex ] || { echo "umask $u: f=$(stat -c %a f) x=$(stat -c %a x.sh)"; return 1; }
+  done
+}
+
 for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \
          t_hostile_gitignore_is_fast t_long_history_export \
-         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog t_hook_changes_in_commit t_stale_temp_files t_plugin_umask_002 $EXTRA_TESTS; do
+         t_autosave_secrets_guard t_unreadable_not_deleted t_restore_keeps_backup t_branch_delete t_sync_follows_git_reset t_sync_divergence t_reflog t_hook_changes_in_commit t_stale_temp_files t_plugin_umask_002 t_file_modes_follow_umask $EXTRA_TESTS; do
   [ -n "$BIO_ONLY" ] && case " $BIO_ONLY " in *" ${f#t_} "*) ;; *) continue;; esac   # BIO_ONLY="name1 name2" runs just those
   mkdir -p "$T/case-$f"; ( cd "$T/case-$f" && t "${f#t_}" "$f" )
 done | tee "$T/results"

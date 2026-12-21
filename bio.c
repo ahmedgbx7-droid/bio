@@ -105,6 +105,9 @@ static void wr(const char *path, const void *d, size_t n, int mode) {
 }
 static void wrs(const char *path, const char *s) { wr(path, s, strlen(s), 0644); }
 /* same as wr(), but the data comes from another file and is copied in chunks (big files never sit in memory) */
+/* files in the working folder get what a normal program would get: 0666 or 0777 minus the user's umask (not a fixed 0644/0755) */
+static mode_t cur_umask(void) { static int got; static mode_t u; if (!got) { u = umask(0); umask(u); got = 1; } return u; }
+static int wt_mode(int gitmode) { return (gitmode == 100755 ? 0777 : 0666) & ~cur_umask(); }
 static void copy_atomic(const char *src, const char *path, int mode) {
     mkpar(path);
     char *tmp; FILE *o = tmp_open(path, &tmp);
@@ -812,12 +815,12 @@ static void write_ent(const Ent *e) {
     no_link_parents(e->path);
     if (e->mode != 160000 && e->mode != 120000) {
         char op[200]; struct stat os; obj_path(e->h, op);
-        if (stat(op, &os) == 0 && os.st_size > (off_t)BIG_FILE) { copy_atomic(op, e->path, e->mode == 100755 ? 0755 : 0644); return; }
+        if (stat(op, &os) == 0 && os.st_size > (off_t)BIG_FILE) { copy_atomic(op, e->path, wt_mode(e->mode)); return; }
     }
     if (e->mode == 160000) { mkpar(e->path); if (!isdir(e->path)) mkdir(e->path, 0777); return; }   /* submodules are managed by git */
     size_t n; char *d = get(e->h, &n);
     if (e->mode == 120000) { mkpar(e->path); unlink(e->path); char *t = xm(n + 1); memcpy(t, d, n); t[n] = 0; if (symlink(t, e->path)) die("cannot link %s", e->path); free(t); }
-    else wr(e->path, d, n, e->mode == 100755 ? 0755 : 0644);
+    else wr(e->path, d, n, wt_mode(e->mode));
     free(d);
 }
 /* make the folder look exactly like the snapshot */
@@ -1589,7 +1592,7 @@ static void require_repo(void) {
 }
 
 static void make_dirs(void) {
-    mkdir(".bio", 0777); mkdir(".bio/obj", 0777); mkdir(".bio/refs", 0777); mkdir(".bio/map", 0777);
+    mkdir(".bio", 0700); mkdir(".bio/obj", 0777); mkdir(".bio/refs", 0777); mkdir(".bio/map", 0777);
     mkdir(".bio/map/b2g", 0777); mkdir(".bio/map/g2b", 0777);
     wrs(".bio/HEAD", "ref: main\n");
 }
@@ -2040,13 +2043,13 @@ static int cmd_merge(char **a, int n) {
         if (have_git()) {
             char *fo = tmpwrite(od, lo), *ft = tmpwrite(td, lt), *fb = tmpwrite(bd, lb);
             size_t ml; char *mg = cap(&ml, "git merge-file -p -L yours -L base -L theirs %s %s %s 2>/dev/null", fo, fb, ft);
-            if (cap_rc >= 0 && cap_rc < 128) { no_link_parents(p); wr(p, mg, ml, eo->mode == 100755 ? 0755 : 0644); ok = 1; if (cap_rc > 0) { conflicts++; bf(&list, "  %s\n", p); } }
+            if (cap_rc >= 0 && cap_rc < 128) { no_link_parents(p); wr(p, mg, ml, wt_mode(eo->mode)); ok = 1; if (cap_rc > 0) { conflicts++; bf(&list, "  %s\n", p); } }
             unlink(fo); unlink(ft); unlink(fb);
         }
         if (!ok) {
             Buf m = {0}; bs(&m, "<<<<<<< yours\n"); bp(&m, od, lo); if (lo && od[lo-1] != '\n') bs(&m, "\n");
             bs(&m, "=======\n"); bp(&m, td, lt); if (lt && td[lt-1] != '\n') bs(&m, "\n"); bs(&m, ">>>>>>> theirs\n");
-            no_link_parents(p); wr(p, m.d, m.n, 0644); conflicts++; bf(&list, "  %s\n", p);
+            no_link_parents(p); wr(p, m.d, m.n, wt_mode(100644)); conflicts++; bf(&list, "  %s\n", p);
         }
     }
     if (conflicts) {
