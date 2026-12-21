@@ -203,8 +203,9 @@ t_sync_divergence() {          # A2: a real divergence is reported once; --prefe
   [ "$(git log -1 --format=%s)" = bio-side ]; [ ! -e .bio/diverged ]
 }
 
-# the second teammate keeps new tests in tests/team2.sh (defines t_* functions and sets EXTRA_TESTS="t_a t_b") so run.sh never conflicts
+# further tests live in tests/team2.sh and tests/team3.sh (they define t_* functions and add to EXTRA_TESTS), sourced here
 [ -f "$(dirname "$0")/team2.sh" ] && . "$(dirname "$0")/team2.sh"
+[ -f "$(dirname "$0")/team3.sh" ] && . "$(dirname "$0")/team3.sh"
 
 t_reflog() {                   # A6: every ref move is logged, bio reflog shows it, tidy keeps what the last 90 days point at
   fresh; echo a > f; "$BIO" save one >/dev/null; echo b > f; "$BIO" save two >/dev/null

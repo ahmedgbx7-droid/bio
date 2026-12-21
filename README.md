@@ -38,19 +38,24 @@ bio l                     # history
 | Start | `bio make` | start a bio folder here |
 | | `bio clone <url> [name]` | download a git repo, .zip/.tar.gz or folder |
 | | `bio who <name> <email>` | say who you are |
-| Everyday | `bio save [message]` | save everything (`-f` overrides the secret check, `-n` skips git hooks, `--no-plugins` skips plugin checks) |
-| | `bio s` | what changed? |
-| | `bio d [a] [b]` | show the changes |
-| | `bio show [id]` | what one version changed |
-| | `bio restore <id> <file>` | get a file back from an older version |
-| | `bio verify` | check that nothing in `.bio` is damaged |
-| | `bio tidy [-y]` | free space: remove saved data that nothing needs any more and is older than 14 days (`-y` does it; without it bio only shows what it would remove) |
-| | `bio l [n\|all]` | history |
+| Everyday | `bio save [message]` | save everything (`-f` overrides secret/conflict checks, `-n` skips hooks, `--amend` rewrites the tip, `--no-plugins` skips plugins) |
+| | `bio s [-q\|--porcelain]` | what changed? (exit 1 if dirty) |
+| | `bio d [a] [b] [--stat]` | show the changes (native `--stat`, colors + pager on a tty) |
+| | `bio show [-p] [id]` | what one version changed (`-p` includes the patch) |
+| | `bio restore <id> <file>` / `bio co <id> -- <file>` | get a file back from an older version |
+| | `bio verify [--repair]` | check objects, trees, parents, blobs; optional repair from git |
+| | `bio tidy [-y]` | free unused objects older than 14 days |
+| | `bio l [n\|all] [--graph] [-S text]` | history (all branches, graph, search) |
+| | `bio ignore <pattern>` | append to `.biignore` |
+| | `bio archive <id> [out.zip\|out.tar.gz]` | pack a version into an archive |
+| | `bio watch [seconds]` / `bio checkpoints` | periodic local checkpoints (expire with tidy) |
 | Undo | `bio undo [files]` / `bio redo` | throw away unsaved changes / bring them back |
-| | `bio back [~n\|id]` | look at an older version |
-| Branches | `bio br [name]`, `bio sw [-c] <name\|id>`, `bio merge <branch>` | list/make, switch, merge |
+| | `bio back [~n\|-n N\|id]` | look at an older version |
+| Branches | `bio br [name [start]]`, `bio br -m old new`, `bio sw [-c] <name\|id>`, `bio merge <branch>` | list/make/rename, switch, merge |
 | Servers | `bio link <url>`, `bio push`, `bio pull` | connect and sync with any git server |
-| Other | `bio grep <text>`, `bio sync [on\|off]` | search; the `.git` mirror |
+| Other | `bio grep [-v id] <text>`, `bio sync [on\|off]` | search (respects ignore, skip binary); the `.git` mirror |
+
+Set `BIO_LANG=ar` for a few Arabic status messages. Autosaves before push/pull/switch/merge also run the secrets guard. The git bridge remembers the last agreed (bio, git) pair per branch and follows resets/amends, or reports a real divergence once (`bio sync --prefer-bio` / `--prefer-git`). |
 
 Anything else is passed straight to git (`bio rebase`, `bio stash`, `bio tag`, `bio blame`, ...). Run `bio help` for the full list.
 

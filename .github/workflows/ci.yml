@@ -1,0 +1,43 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            extra: ""
+          - os: ubuntu-latest
+            extra: "-fsanitize=address,undefined"
+          - os: macos-latest
+            extra: ""
+          - os: windows-latest
+            shell: msys2
+            extra: ""
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell || 'bash' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSYS2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc make git
+      - name: Build
+        run: make CFLAGS="-O2 -Wall -Wextra -Werror ${{ matrix.extra }}"
+      - name: Test
+        run: bash tests/run.sh ./bio
+      - name: No-flock build + test
+        if: runner.os == 'Linux' && matrix.extra == ''
+        run: |
+          make clean || true
+          make CFLAGS="-O2 -Wall -Wextra -Werror -DBIO_NO_FLOCK" BIO_NO_FLOCK_BUILD=1
+          BIO_NO_FLOCK_BUILD=1 bash tests/run.sh ./bio
