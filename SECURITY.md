@@ -20,6 +20,7 @@ Only the latest release on `main` receives fixes.
 - `bio clone` writing outside the target folder (path traversal in archives or repositories).
 - A repository making bio run code without you choosing to (plugins are meant to live outside the repository, so this should never happen).
 - Corruption or loss of saved data that `bio verify` does not catch.
+- An automatic save (before push, pull, switch, merge or back) letting a refused secret or file through, or a sync that overwrites work on either side without a report.
 
 ## Out of scope
 

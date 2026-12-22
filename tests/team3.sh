@@ -59,4 +59,27 @@ t_entropy_secret() {   # D2: a long mixed random-looking value in an assignment 
   must_fail "$BIO" save one >/dev/null 2>&1; says 'high-entropy' "$BIO" save one
   echo 'token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' > conf.txt; "$BIO" save two >/dev/null
 }
-EXTRA_TESTS="$EXTRA_TESTS t_import_incremental t_sync_skip_unchanged t_tidy_shared_trees t_fuzz_parsers t_merge_conflict_markers t_entropy_secret"
+t_arabic_messages() {   # E10: BIO_LANG=ar translates fixed messages, English stays the default
+  fresh; echo a > f; "$BIO" save one >/dev/null
+  says 'nothing to undo' "$BIO" undo
+  out=$(BIO_LANG=ar "$BIO" undo 2>&1); [ "$out" = "مفيش حاجة تتراجع عنها" ]
+  says 'bio 0.5' "$BIO" --version
+}
+t_log_and_grep_options() {   # E5/E6: bio's own log and grep options work (they must not be sent to git)
+  fresh; echo hello > a.txt; printf 'hello\0' > b.bin; "$BIO" save one >/dev/null; echo more >> a.txt; "$BIO" save "second thing" >/dev/null
+  [ "$("$BIO" l -S second | wc -l)" -eq 1 ]; [ "$("$BIO" l --author zzzz | wc -l)" -eq 0 ]
+  says 'second thing' "$BIO" l --all --graph
+  out=$("$BIO" grep -I hello); echo "$out" | grep -q 'a.txt'; ! echo "$out" | grep -q 'b.bin'
+  says 'a.txt' "$BIO" grep -v "$("$BIO" l | tail -1 | cut -c1-8)" hello
+  must_fail "$BIO" grep --nonsense x >/dev/null 2>&1
+}
+t_diff_file_and_checkpoints() {   # E1: bio d <file>; E8: watch makes restorable checkpoints, none twice for the same content
+  fresh; echo a > f; echo x > g; "$BIO" save one >/dev/null; echo b >> f; echo y >> g
+  out=$("$BIO" d f); echo "$out" | grep -q '^+b'; ! echo "$out" | grep -q '^+y'
+  must_fail "$BIO" d nosuch >/dev/null 2>&1
+  ( timeout 4 "$BIO" watch 1 >/dev/null 2>&1 || true )
+  [ "$("$BIO" checkpoints | wc -l)" -eq 1 ]; says 'f' "$BIO" checkpoints 1
+  echo precious > f; "$BIO" checkpoints 1 f >/dev/null; [ "$(cat f)" = "$(printf 'a\nb')" ]
+  must_fail "$BIO" checkpoints 9 >/dev/null 2>&1
+}
+EXTRA_TESTS="$EXTRA_TESTS t_import_incremental t_sync_skip_unchanged t_tidy_shared_trees t_fuzz_parsers t_merge_conflict_markers t_entropy_secret t_arabic_messages t_log_and_grep_options t_diff_file_and_checkpoints"

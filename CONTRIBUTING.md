@@ -19,6 +19,18 @@ echo hi > a.txt && /path/to/bio save "first"
 /path/to/bio verify
 ```
 
+## Tests
+
+Every fix or feature needs a test: add a `t_<name>` function (a shell function, see `tests/run.sh` and `tests/team2.sh`) and register it in `EXTRA_TESTS`.
+
+```bash
+bash tests/run.sh                     # everything (about 3 minutes on a phone)
+BIO_ONLY="reflog basic" bash tests/run.sh   # only these
+make check                            # bio_plugin.h and the copy inside bio.c must match
+```
+
+Build with `make CFLAGS="-O2 -Wall -Wextra -Werror"` before you send a change. Do not change the on-disk format of `.bio` in a way that breaks existing folders without a migration.
+
 ## Guidelines
 
 - Keep the single-file design and avoid new dependencies unless they are clearly worth it.

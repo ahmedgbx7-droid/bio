@@ -9,7 +9,7 @@ bio keeps its own store (`.bio/`) with SHA-256 snapshots and short commands, and
 - Everything is tracked automatically: no `add`, no staging area.
 - Safety first: `bio save` refuses files that look like secrets (keys, `.env`, tokens).
 - Plugins are single `.c` files that bio compiles for you.
-- Works on Linux and Termux/Android. No dependencies beyond a C compiler and `git`.
+- Works on Linux, macOS, MSYS2/Cygwin and Termux/Android. No dependencies beyond a C compiler (git is optional but recommended).
 
 ## Build
 
@@ -40,7 +40,7 @@ bio l                     # history
 | | `bio who <name> <email>` | say who you are |
 | Everyday | `bio save [message]` | save everything (`-f` overrides secret/conflict checks, `-n` skips hooks, `--amend` rewrites the tip, `--no-plugins` skips plugins) |
 | | `bio s [-q\|--porcelain]` | what changed? (exit 1 if dirty) |
-| | `bio d [a] [b] [--stat]` | show the changes (native `--stat`, colors + pager on a tty) |
+| | `bio d [a] [b] [file...] [--stat]` | show the changes, all or only for the named files (native `--stat`, colors + pager on a tty) |
 | | `bio show [-p] [id]` | what one version changed (`-p` includes the patch) |
 | | `bio restore <id> <file>` / `bio co <id> -- <file>` | get a file back from an older version |
 | | `bio verify [--repair]` | check objects, trees, parents, blobs; optional repair from git |
@@ -48,14 +48,43 @@ bio l                     # history
 | | `bio l [n\|all] [--graph] [-S text]` | history (all branches, graph, search) |
 | | `bio ignore <pattern>` | append to `.biignore` |
 | | `bio archive <id> [out.zip\|out.tar.gz]` | pack a version into an archive |
-| | `bio watch [seconds]` / `bio checkpoints` | periodic local checkpoints (expire with tidy) |
+| | `bio watch [seconds]` | keep local checkpoints while you work (none twice for the same content, expire after 14 days) |
+| | `bio checkpoints [n [file...]]` | list checkpoints (1 = newest) / list the files in one / get files back from it |
 | Undo | `bio undo [files]` / `bio redo` | throw away unsaved changes / bring them back |
 | | `bio back [~n\|-n N\|id]` | look at an older version |
 | Branches | `bio br [name [start]]`, `bio br -m old new`, `bio sw [-c] <name\|id>`, `bio merge <branch>` | list/make/rename, switch, merge |
 | Servers | `bio link <url>`, `bio push`, `bio pull` | connect and sync with any git server |
 | Other | `bio grep [-v id] <text>`, `bio sync [on\|off]` | search (respects ignore, skip binary); the `.git` mirror |
 
-Set `BIO_LANG=ar` for a few Arabic status messages. Autosaves before push/pull/switch/merge also run the secrets guard. The git bridge remembers the last agreed (bio, git) pair per branch and follows resets/amends, or reports a real divergence once (`bio sync --prefer-bio` / `--prefer-git`). |
+### Safety
+
+- `bio save` refuses files that look like secrets (names such as `.env`, key files, known token formats, and long random-looking values in assignments). Override with `-f`. A line `path@sha256` in `.bio/secrets-allow` allows one exact content only, so a file is checked again as soon as it changes.
+- The automatic save before `push`, `pull`, `sw`, `merge` and `back` runs the same checks and stops the command if something is refused (`-f` overrides; use `--force-save` for `push` and `pull`, where `-f` belongs to git).
+- A file or folder bio cannot read stops the save instead of being recorded as deleted.
+- `bio restore` and `bio undo` keep a backup of unsaved work; `bio undo` / `bio redo` can bring it back.
+- `bio reflog` lists every move of a branch or HEAD. `bio tidy` keeps everything the last 90 days of the reflog point at.
+
+### Git bridge
+
+bio keeps a `.git` folder in step with `.bio`. For every branch it remembers the last (bio, git) pair they agreed on, in `.bio/synced/`:
+
+- only git moved (reset, amend, rebase, a pull): bio follows git, even backwards;
+- only bio moved: the change is exported to git;
+- both moved and neither contains the other: bio reports it once, leaves both alone, and waits for `bio sync --prefer-bio` or `bio sync --prefer-git`.
+
+### Merging
+
+`bio merge` finds the closest common ancestor by commit time. With a criss-cross history (several equally good bases) it picks the newest one, and the lexicographically largest id on a tie, so the choice is stable. Text files are merged per changed region, with conflict markers only where both sides changed the same lines (git's `merge-file` when git is installed, a built-in three-way merge otherwise). Files over 4 MB are never loaded: if both sides changed one, your version is kept and the file is listed as a conflict. `bio save` refuses files that still contain conflict markers while a merge is open (`-f` overrides).
+
+### Environment
+
+| Variable | Effect |
+|---|---|
+| `BIO_LANG=ar` | Arabic status messages (English is the default) |
+| `BIO_PAGER` | pager for `bio d` / `bio show` on a terminal (default `less -R`) |
+| `NO_COLOR` | turn colors off |
+
+Ignore rules come from `.biignore`, `.gitignore`, `.git/info/exclude`, `core.excludesFile` and `~/.config/git/ignore`.
 
 Anything else is passed straight to git (`bio rebase`, `bio stash`, `bio tag`, `bio blame`, ...). Run `bio help` for the full list.
 
@@ -74,6 +103,8 @@ Plugins can also hook into saving (`bio_before_save` can cancel a save, `bio_aft
 Plugins live outside the repository, so a repository can never ship code that runs on your machine.
 
 Security notes: paths coming from a repository that point into `.bio` or `.git` (or use `..`) are ignored, bio never writes through symbolic links, and git is kept out of the `.bio` folder (sparse checkout), so a repository can't plant files such as `.bio/secrets-allow`. Files bigger than 4 MB are hashed, saved, restored and exported to the git mirror in chunks, without loading them into memory.
+
+Testing: `make && bash tests/run.sh` runs the whole suite (about 3 minutes on a phone); `BIO_ONLY="name1 name2" bash tests/run.sh` runs only the named tests. CI builds with `-Wall -Wextra -Werror` on Linux, macOS and MSYS2 and runs once with the address and undefined-behaviour sanitizers.
 
 Building: `make` builds bio with the plugin header taken from `bio_plugin.h`; `cc bio.c -ldl` works too (it uses the copy inside `bio.c`), and `make check` verifies that the two copies are the same.
 

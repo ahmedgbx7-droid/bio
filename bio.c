@@ -1,4 +1,4 @@
-/* bio - simple version control that speaks git.  v0.4
+/* bio - simple version control that speaks git.  v0.5
  *
  * bio is its own tool: its own store (.bio/), its own SHA-256 snapshots, its own
  * short commands.  A built-in bridge translates to/from git, so the same folder
@@ -32,7 +32,7 @@
 # endif
 #endif
 
-#define VERSION "0.4"
+#define VERSION "0.5"
 #define PF(a, b) __attribute__((format(printf, a, b)))
 #define BIG_FILE (4u << 20)   /* files bigger than this are streamed, never loaded whole */
 
@@ -46,6 +46,17 @@ static const char *tr(const char *en) {
     if (!strcmp(en, "no changes")) return "مفيش تغييرات";
     if (!strcmp(en, "nothing saved yet")) return "لسه مفيش نسخ محفوظة";
     if (!strcmp(en, "already up to date")) return "بالفعل محدّث";
+    if (!strcmp(en, "already a bio folder")) return "ده فولدر bio بالفعل";
+    if (!strcmp(en, "nothing logged yet")) return "لسه مفيش حاجة مسجلة";
+    if (!strcmp(en, "nothing to undo")) return "مفيش حاجة تتراجع عنها";
+    if (!strcmp(en, "restored what undo threw away")) return "رجّعت اللي التراجع كان رماه";
+    if (!strcmp(en, "no branches yet (save something first)")) return "لسه مفيش فروع (احفظ حاجة الأول)";
+    if (!strcmp(en, "already there")) return "إنت فيه بالفعل";
+    if (!strcmp(en, "undone. Changed your mind?  bio redo")) return "اتراجع. غيرت رأيك؟  bio redo";
+    if (!strcmp(en, "git mirror off")) return "نسخة git الموازية اتقفلت";
+    if (!strcmp(en, "git mirror on")) return "نسخة git الموازية اشتغلت";
+    if (!strcmp(en, "no checkpoints")) return "مفيش نقاط حفظ";
+    if (!strcmp(en, "nothing to settle")) return "مفيش حاجة تتحسم";
     return en;
 }
 PF(1, 2) static void die(const char *f, ...) {
@@ -1857,7 +1868,7 @@ static void make_dirs(void) {
     wrs(".bio/HEAD", "ref: main\n");
 }
 static int cmd_make(void) {
-    if (isdir(".bio")) { puts("already a bio folder"); return 0; }
+    if (isdir(".bio")) { puts(tr("already a bio folder")); return 0; }
     make_dirs();
     if (!getcwd(root, sizeof root)) die("cannot read current folder");
     load_ignore(); sync_import();
@@ -1882,7 +1893,7 @@ static int save_impl(const char *msg, int quiet) {
         unlink(".git/MERGE_HEAD"); unlink(".git/MERGE_MSG"); unlink(".git/MERGE_MODE");
     }
     Chg *c; int nc = mdiff(&h, &w, &c);
-    if (!nc && !mh && !gm) { if (!quiet) puts("nothing to save: everything is already saved"); return 0; }
+    if (!nc && !mh && !gm) { if (!quiet) puts(tr("nothing to save: everything is already saved")); return 0; }
     char *m = (msg && *msg) ? xs(msg) : mh ? xs("finish merge") : gm ? xs("merge") : auto_msg(c, nc);
     if (explicit_save || guard_mode) {
         if (!lfs_ok(c, nc)) { save_rc = 1; save_blocked = 1; return 0; }
@@ -1924,7 +1935,7 @@ static int save_impl(const char *msg, int quiet) {
           if (d) {
               w = w2; nc = mdiff(&h, &w, &c);
               if (!opt_force && !secrets_ok(&w, c2, d)) { save_rc = 1; save_blocked = 1; return 0; }
-              if (!nc && !mh && !gm) { if (!quiet) puts("nothing to save: everything is already saved"); return 0; }
+              if (!nc && !mh && !gm) { if (!quiet) puts(tr("nothing to save: everything is already saved")); return 0; }
           } }
     }
     Buf tb = {0}; mser(&w, &tb); char t[65]; put(tb.d, tb.n, t);
@@ -2077,9 +2088,13 @@ static int cmd_diff(char **av, int ac) {
         i++;
     }
     Man h = {0}, w = {0}; Chg *c; char t[65]; int wv = 0;
+    char *only[8]; int nonly = 0;   /* bio d [a] [b] <file>...: names that are not versions limit the diff to those files */
+    while (nac > 0 && nonly < 8) { char tt[65]; if (resolve(args[nac - 1], tt)) break; only[nonly++] = rel_to_root(args[nac - 1]); nac--; }
     if (nac >= 1) { if (!resolve(args[0], t)) die("cannot find '%s'", args[0]); mload(t, &h); } else mload(head_commit(), &h);
     if (nac >= 2) { if (!resolve(args[1], t)) die("cannot find '%s'", args[1]); mload(t, &w); wv = 1; } else scan_all(&w, 0);
     int n = mdiff(&h, &w, &c);
+    for (int k = 0; k < nonly; k++) { struct stat fs0; if (!mfind(&h, only[k]) && !mfind(&w, only[k]) && stat(only[k], &fs0)) die("cannot find '%s' (not a version, not a file)", only[k]); }
+    if (nonly) { int kept = 0; for (int i = 0; i < n; i++) { int keep = 0; for (int k = 0; k < nonly; k++) { size_t l = strlen(only[k]); if (!strcmp(c[i].p, only[k]) || (!strncmp(c[i].p, only[k], l) && c[i].p[l] == '/')) keep = 1; } if (keep) c[kept++] = c[i]; } n = kept; }
     if (!n) { puts(tr("no changes")); return 0; }
     if (want_stat) {
         for (int i = 0; i < n; i++) printf(" %c  %s\n", c[i].c, c[i].p);
@@ -2160,17 +2175,20 @@ static int cmd_show(char **a, int n) {
     return 0;
 }
 static void undo_push(const char *id);
+/* keep everything that is not saved yet on the undo stack (so a command that overwrites files can be taken back) */
+static void backup_unsaved(void) {
+    Man h = {0}, w = {0}; Chg *c; char *hc = head_commit(); mload(hc, &h); scan_all(&w, 1);
+    if (mdiff(&h, &w, &c)) {
+        Buf tb = {0}; mser(&w, &tb); char bt[65], bk[65]; put(tb.d, tb.n, bt);
+        char *par[1] = {hc}; mkcommit(bt, par, hc ? 1 : 0, "backup before restore", bk); undo_push(bk);
+        printf("your unsaved work is backed up as %.8s (get a file back with: bio restore %.8s <file>)\n", bk, bk);
+    }
+}
 static int cmd_restore(char **a, int n) {
     if (n < 2) die("usage: bio restore <version> <file>...   (get files back from an older version)");
     char t[65]; if (!resolve(a[0], t)) die("cannot find '%s'", a[0]);
     Man m = {0}; mload(t, &m); int bad = 0;
-    /* restore overwrites files: first keep everything that is not saved yet, like bio undo does */
-    { Man h = {0}, w = {0}; Chg *c; char *hc = head_commit(); mload(hc, &h); scan_all(&w, 1);
-      if (mdiff(&h, &w, &c)) {
-          Buf tb = {0}; mser(&w, &tb); char bt[65], bk[65]; put(tb.d, tb.n, bt);
-          char *par[1] = {hc}; mkcommit(bt, par, hc ? 1 : 0, "backup before restore", bk); undo_push(bk);
-          printf("your unsaved work is backed up as %.8s (get a file back with: bio restore %.8s <file>)\n", bk, bk);
-      } }
+    backup_unsaved();   /* restore overwrites files: first keep everything that is not saved yet, like bio undo does */
     for (int i = 1; i < n; i++) {
         char *p = rel_to_root(a[i]); size_t l = strlen(p); while (l > 1 && p[l - 1] == '/') p[--l] = 0; int hit = 0;
         if (!safe_rel(p)) { fprintf(stderr, "bio: not touching '%s'\n", a[i]); bad = 1; continue; }
@@ -2185,7 +2203,7 @@ static int cmd_restore(char **a, int n) {
 /* bio reflog [n|all]: every move of a branch or of HEAD, newest first */
 static int cmd_reflog(char **a, int n) {
     long lim = 30; if (n && !strcmp(a[0], "all")) lim = -1; else if (n && atol(a[0]) > 0) lim = atol(a[0]);
-    char *d = rd(".bio/reflog", NULL); if (!d || !*d) { puts("nothing logged yet"); return 0; }
+    char *d = rd(".bio/reflog", NULL); if (!d || !*d) { puts(tr("nothing logged yet")); return 0; }
     long cnt = 0; char **ls = NULL; size_t nl = 0;
     for (char *l = d; *l; ) { char *e = strchr(l, '\n'); if (e) *e = 0; if (*l) { ls = realloc(ls, (nl + 1) * sizeof *ls); if (!ls) die("out of memory"); ls[nl++] = l; } if (!e) break; l = e + 1; }
     for (size_t i = nl; i-- > 0 && (lim < 0 || cnt < lim); cnt++) {
@@ -2340,7 +2358,7 @@ static int cmd_log(char **a, int n) {
     load_refs(); char *cb = cur_branch();
     Set seen = {0}; char **q = NULL; int qn = 0, qc = 0;
     if (all) { for (int i = 0; i < nrefs; i++) { q = xr(q, (++qc) * sizeof(char *)); q[qn++] = xs(refs[i].h); } }
-    else { char *h = head_commit(); if (!h) { puts("nothing saved yet"); return 0; } q = xm(sizeof(char *)); q[qn++] = xs(h); qc = 1; }
+    else { char *h = head_commit(); if (!h) { puts(tr("nothing saved yet")); return 0; } q = xm(sizeof(char *)); q[qn++] = xs(h); qc = 1; }
     int shown = 0;
     while (qn && shown < lim) {
         char *h = q[--qn];
@@ -2374,7 +2392,7 @@ static int cmd_log(char **a, int n) {
     return 0;
 }
 static int cmd_branch(char **a, int n) {
-    if (!n) { load_refs(); char *cb = cur_branch(); for (int i = 0; i < nrefs; i++) printf("%c %s\n", cb && !strcmp(cb, refs[i].name) ? '*' : ' ', refs[i].name); if (!nrefs) puts("no branches yet (save something first)"); return 0; }
+    if (!n) { load_refs(); char *cb = cur_branch(); for (int i = 0; i < nrefs; i++) printf("%c %s\n", cb && !strcmp(cb, refs[i].name) ? '*' : ' ', refs[i].name); if (!nrefs) puts(tr("no branches yet (save something first)")); return 0; }
     if ((!strcmp(a[0], "-d") || !strcmp(a[0], "-D")) && n > 1) {
         int force = a[0][1] == 'D';
         char *cb = cur_branch(); if (cb && !strcmp(cb, a[1])) die("cannot delete the branch you are on");
@@ -2440,7 +2458,7 @@ static int cmd_switch(char **a, int n) {
         if (is_sha1(o) && import_rev(o) && map_get("g2b", o, b)) { ref_set(name, b); printf("created local branch %s from the server\n", name); }
     }
     if (!resolve(name, t)) die("no branch or version called '%s'", name);
-    if (cb && !strcmp(cb, name)) { puts("already there"); return 0; }
+    if (cb && !strcmp(cb, name)) { puts(tr("already there")); return 0; }
     autosave("autosave before switching");
     to_commit(t);
     char *r = ref_get(name);
@@ -2489,7 +2507,7 @@ static void undo_drop(void) {
 static int cmd_undo(char **a, int n) {
     Man h = {0}, w = {0}; Chg *c; char *hc = head_commit(); mload(hc, &h); scan_all(&w, 1);
     int nc = mdiff(&h, &w, &c);
-    if (!nc && !exists(".bio/MERGE_HEAD")) { puts("nothing to undo"); return 0; }
+    if (!nc && !exists(".bio/MERGE_HEAD")) { puts(tr("nothing to undo")); return 0; }
     Buf tb = {0}; mser(&w, &tb); char t[65], out[65]; put(tb.d, tb.n, t);
     char *par[1] = {hc}; mkcommit(t, par, hc ? 1 : 0, "undo backup", out); undo_push(out);
     if (!n) { restore_tree(&h); unlink(".bio/MERGE_HEAD"); }
@@ -2499,12 +2517,12 @@ static int cmd_undo(char **a, int n) {
         for (int k = 0; k < h.n; k++) if (!strcmp(h.e[k].path, p) || (!strncmp(h.e[k].path, p, l) && h.e[k].path[l] == '/')) { write_ent(&h.e[k]); hit = 1; }
         if (!hit) { no_link_parents(p); unlink(p); rmpar(p); }
     }
-    puts("undone. Changed your mind?  bio redo"); return 0;
+    puts(tr("undone. Changed your mind?  bio redo")); return 0;
 }
 static int cmd_redo(void) {
     char *u = undo_peek(); if (!u) die("nothing to redo");
     if (is_dirty()) die("you have unsaved changes: save them or undo first");
-    to_commit(u); undo_drop(); puts("restored what undo threw away"); return 0;
+    to_commit(u); undo_drop(); puts(tr("restored what undo threw away")); return 0;
 }
 
 static int sameent(Ent *a, Ent *b) { if (!a || !b) return !a && !b; return !strcmp(a->h, b->h) && a->mode == b->mode; }
@@ -2517,9 +2535,9 @@ static int cmd_merge(char **a, int n) {
     if (!head_commit()) die("nothing saved yet");
     autosave("autosave before merge");
     char *oh = head_commit();
-    if (!strcmp(oh, th)) { puts("already up to date"); return 0; }
+    if (!strcmp(oh, th)) { puts(tr("already up to date")); return 0; }
     char *base = merge_base(oh, th);
-    if (base && !strcmp(base, th)) { puts("already up to date"); return 0; }
+    if (base && !strcmp(base, th)) { puts(tr("already up to date")); return 0; }
     if (base && !strcmp(base, oh)) { to_commit(th); advance(th); printf("fast-forwarded to %.8s\n", th); return 0; }
     Man o = {0}, t = {0}, b = {0}; mload(oh, &o); mload(th, &t); if (base) mload(base, &b);
     int tot = o.n + t.n + b.n, np = 0; char **names = xm((tot + 1) * sizeof(char *));
@@ -2703,8 +2721,8 @@ static int cmd_clone(char **a, int n) {
 }
 
 static int cmd_sync(char **a, int n) {
-    if (n && !strcmp(a[0], "off")) { wrs(".bio/nosync", "1\n"); puts("git mirror off"); return 0; }
-    if (n && !strcmp(a[0], "on")) { unlink(".bio/nosync"); sync_import(); sync_export(); puts("git mirror on"); return 0; }
+    if (n && !strcmp(a[0], "off")) { wrs(".bio/nosync", "1\n"); puts(tr("git mirror off")); return 0; }
+    if (n && !strcmp(a[0], "on")) { unlink(".bio/nosync"); sync_import(); sync_export(); puts(tr("git mirror on")); return 0; }
     int pb = n && !strcmp(a[0], "--prefer-bio"), pg = n && !strcmp(a[0], "--prefer-git");
     if (n && !pb && !pg) die("usage: bio sync [on|off|--prefer-bio [branch]|--prefer-git [branch]]");
     sync_import();
@@ -2721,7 +2739,7 @@ static int cmd_sync(char **a, int n) {
             div_clear(name); done++;
             printf("%s: kept %s's version\n", name, pb ? "bio" : "git");
         }
-        if (!done) puts("nothing to settle");
+        if (!done) puts(tr("nothing to settle"));
         nskips = 0;
     }
     sync_export(); puts(exists(".bio/nosync") ? "git mirror is off (bio sync on)" : "bio and .git are in sync"); return 0;
@@ -2750,15 +2768,35 @@ static int cmd_archive(char **a, int n) {
     printf("wrote %s from %.8s (%d files)\n", out, t, m.n);
     mfree(&m); return 0;
 }
+/* bio checkpoints                 list (1 = newest)
+ * bio checkpoints <n>             the files in checkpoint n
+ * bio checkpoints <n> <file>...   get files back from checkpoint n (your unsaved work is backed up first) */
 static int cmd_checkpoints(char **a, int n) {
-    (void)a; (void)n;
-    DIR *D = opendir(".bio/checkpoints"); if (!D) { puts("no checkpoints"); return 0; }
+    DIR *D = opendir(".bio/checkpoints"); if (!D) { puts(tr("no checkpoints")); return 0; }
     struct dirent *e; char **names = NULL; int nn = 0;
-    while ((e = readdir(D))) if (e->d_name[0] != '.') { names = xr(names, (nn + 1) * sizeof(char *)); names[nn++] = xs(e->d_name); }
+    while ((e = readdir(D))) if (e->d_name[0] != '.' && strlen(e->d_name) > 65 && strchr(e->d_name, '-')) { names = xr(names, (nn + 1) * sizeof(char *)); names[nn++] = xs(e->d_name); }
     closedir(D);
-    qsort(names, nn, sizeof(char *), (int(*)(const void*,const void*))strcmp);
-    for (int i = 0; i < nn; i++) { printf("%s\n", names[i]); free(names[i]); }
-    free(names); return 0;
+    if (!nn) { puts(tr("no checkpoints")); return 0; }
+    qsort(names, nn, sizeof(char *), (int(*)(const void*,const void*))strcmp);   /* oldest first: names start with the time */
+    if (!n) {
+        for (int i = nn - 1; i >= 0; i--) {
+            time_t t = (time_t)atol(names[i]); char ds[32]; fmtdate(t, ds, sizeof ds);
+            printf("%d  %s  %.8s\n", nn - i, ds, strchr(names[i], '-') + 1);
+        }
+        return 0;
+    }
+    int k = atoi(a[0]); if (k < 1 || k > nn) die("no checkpoint %s (see: bio checkpoints)", a[0]);
+    const char *th = strchr(names[nn - k], '-') + 1; Man m = {0}; mload_tree(th, &m);
+    if (n == 1) { for (int i = 0; i < m.n; i++) puts(m.e[i].path); return 0; }
+    backup_unsaved(); int bad = 0;
+    for (int i = 1; i < n; i++) {
+        char *p = rel_to_root(a[i]); size_t l = strlen(p); while (l > 1 && p[l - 1] == '/') p[--l] = 0; int hit = 0;
+        if (!safe_rel(p)) { fprintf(stderr, "bio: not touching '%s'\n", a[i]); bad = 1; continue; }
+        for (int j = 0; j < m.n; j++)
+            if (!strcmp(m.e[j].path, p) || (!strncmp(m.e[j].path, p, l) && m.e[j].path[l] == '/')) { write_ent(&m.e[j]); hit = 1; printf("restored %s\n", m.e[j].path); }
+        if (!hit) { fprintf(stderr, "bio: '%s' is not in checkpoint %d\n", a[i], k); bad = 1; }
+    }
+    return bad ? 1 : 0;
 }
 static int cmd_watch(char **a, int n) {
     int sec = 300; if (n && atoi(a[0]) > 0) sec = atoi(a[0]);
@@ -2769,6 +2807,10 @@ static int cmd_watch(char **a, int n) {
         Man w = {0}; scan_all(&w, 1);
         if (!w.n) continue;
         Buf tb = {0}; mser(&w, &tb); char th[65]; put(tb.d, tb.n, th);
+        static char lastth[65]; if (!lastth[0]) { /* newest checkpoint already on disk */
+            DIR *LD = opendir(".bio/checkpoints"); long best = 0; if (LD) { struct dirent *le; while ((le = readdir(LD))) { long ts = atol(le->d_name); char *dash = strchr(le->d_name, '-'); if (ts > best && dash && strlen(dash + 1) == 64) { best = ts; strcpy(lastth, dash + 1); } } closedir(LD); } }
+        if (!strcmp(lastth, th)) { mfree(&w); free(tb.d); continue; }   /* nothing changed since the last checkpoint */
+        strcpy(lastth, th);
         time_t now = time(NULL); char *name = fmt("%ld-%s", (long)now, th); char *p = fmt(".bio/checkpoints/%s", name);
         char *s = fmt("%s\n", th); wrs(p, s); free(s); free(p);
         printf("checkpoint %s (%d files)\n", name, w.n); free(name); mfree(&w); free(tb.d);
@@ -2792,10 +2834,15 @@ static int cmd_ignore(char **a, int n) {
     fclose(f); return 0;
 }
 static int cmd_grep(char **a, int n) {
-    if (!n) die("usage: bio grep [-v <id>] <text>");
+    const char *usage = "usage: bio grep [-I] [-v <id>] [--] <text>";
     const char *ver = NULL;
-    if (n >= 2 && !strcmp(a[0], "-v")) { ver = a[1]; a += 2; n -= 2; }
-    if (!n) die("usage: bio grep [-v <id>] <text>");
+    while (n && a[0][0] == '-' && a[0][1]) {   /* options: -I (binary files are always skipped, accepted for clarity), -v <id>, -- */
+        if (!strcmp(a[0], "--")) { a++; n--; break; }
+        if (!strcmp(a[0], "-I")) { a++; n--; }
+        else if (!strcmp(a[0], "-v") && n >= 2) { ver = a[1]; a += 2; n -= 2; }
+        else die("unknown option '%s'. %s", a[0], usage);
+    }
+    if (!n) die("%s", usage);
     if (ver) {
         char t[65]; if (!resolve(ver, t)) die("cannot find '%s'", ver);
         Man m = {0}; mload(t, &m);
@@ -2826,34 +2873,40 @@ static void help(void) {
 "  bio clone <url> [name]   download a git repo, .zip/.tar.gz, video link or folder\n"
 "  bio who <name> <email>   say who you are\n\n"
 "EVERYDAY\n"
-"  bio save [message]       save everything (everything is tracked automatically)\n"
-"  bio s                    what changed?\n"
-"  bio d [a] [b]            show the changes (or between version a and b / a and now)\n"
-"  bio show [id]            what one version changed\n"
+"  bio save [message]       save everything (everything is tracked automatically; --amend rewrites the last one)\n"
+"  bio s [-q|--porcelain]   what changed? (exit code 1 when something is unsaved)\n"
+"  bio d [file] [a] [b]     show the changes (--stat for a summary; colors and a pager on a terminal)\n"
+"  bio show [-p] [id]       what one version changed (-p shows the patch)\n"
 "  bio restore <id> <file>  get a file back from an older version\n"
-"  bio verify               check that nothing in .bio is damaged\n"
+"  bio verify [--repair]    check that nothing in .bio is damaged (--repair restores blobs from .git)\n"
 "  bio tidy [-y]            free space: remove unused saved data older than 14 days (-y to do it)\n"
-"  bio l [n|all]            history\n\n"
+"  bio l [n|all]            history (--all branches, --graph, -S text to search)\n"
+"  bio ignore <pattern>     add a line to .biignore\n"
+"  bio archive <id> [file]  pack a version into .zip or .tar.gz\n"
+"  bio watch [seconds]      keep local checkpoints while you work (never twice for the same content)\n"
+"  bio checkpoints [n [file]]   list them / see what is in one / get files back from it\n\n"
 "UNDO\n"
 "  bio undo [files]         throw away unsaved changes (bio redo brings them back)\n"
 "  bio back [~n|id]         go look at an older version (bio sw <branch> to return)\n"
 "  bio reflog [n|all]       every move of a branch or HEAD (kept 90 days by bio tidy)\n\n"
 "BRANCHES\n"
-"  bio br [name]            list branches / make one      (bio br -d name = delete)\n"
+"  bio br [name [start]]    list branches / make one      (-d delete, -D force delete, -m old new rename)\n"
 "  bio sw [-c] <name|id>    switch branch (-c makes a new one)\n"
 "  bio merge <branch>       bring another branch in\n\n"
 "SERVERS (GitHub, GitLab, any git server, ssh, folders)\n"
 "  bio link <url>           connect a server\n"
 "  bio push                 upload          bio pull   download\n\n"
 "OTHER\n"
-"  bio grep <text>          search files\n"
+"  bio grep [-I] [-v id] <text>   search files (skips ignored files; -I skips binary; -v searches a version)\n"
 "  bio sync [on|off]        the .git mirror next to .bio (on by default)\n"
+"  bio sync --prefer-bio|--prefer-git   settle a branch that changed in both bio and git\n"
 "PLUGINS (your own commands, written in C)\n"
 "  bio config extensions <folder>   choose where plugins live (default: <home>/extensions)\n"
 "  bio plugin new <name>    make <name>.c there from a template (works in every bio folder)\n"
 "  bio <name> [args]        run it          bio plugin list | build | rm <name> | path\n\n"
 "SAFETY\n"
 "  bio save refuses files that look like secrets (keys, .env, tokens); override: bio save -f\n"
+"  the automatic save before push, pull, switch, merge and back runs the same checks (override: -f, or --force-save for push/pull)\n"
 "  bio save runs your git hooks (pre-commit, commit-msg, post-commit); skip: bio save -n\n"
 "  bio save runs your plugins' before-save checks; skip: bio save --no-plugins\n\n"
 "  anything else            goes straight to git:  bio rebase, bio stash, bio tag, bio blame ...");
@@ -2888,7 +2941,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "restore")) rc = cmd_restore(a, n);
     else if (!strcmp(c, "verify")) return cmd_verify(a, n);
     else if (!strcmp(c, "tidy")) return cmd_tidy(a, n);
-    else if (!strcmp(c, "l") || !strcmp(c, "log")) { flags_or_git("log", "log", &a, &n); cmd_log(a, n); return 0; }
+    else if (!strcmp(c, "l") || !strcmp(c, "log")) {
+            /* bio's own log options stay native; any other -flag goes to git (bio log --oneline) */
+            int native = 1; for (int i = 0; i < n; i++) if (a[i][0] == '-' && a[i][1]) {
+                static const char *own[] = {"--all", "--graph", "-S", "--grep", "--author", "--file", NULL}; int ok = 0;
+                for (int k = 0; own[k]; k++) if (!strcmp(a[i], own[k])) ok = 1;
+                if (!ok) native = 0; }
+            if (!native) flags_or_git("log", "log", &a, &n);
+            cmd_log(a, n); return 0; }
     else if (!strcmp(c, "br") || !strcmp(c, "branch")) rc = cmd_branch(a, n);
     else if (!strcmp(c, "sw") || !strcmp(c, "switch") || !strcmp(c, "checkout") || !strcmp(c, "co")) {
             /* E9: bio co <ver> -- <file>...  -> restore */
