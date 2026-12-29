@@ -19,7 +19,7 @@ cd bio
 make
 ```
 
-or directly: `cc -O2 -o bio bio.c -ldl`. Put the `bio` binary somewhere on your `PATH`.
+or directly: `cc -O2 -o bio bio.c $(find src -name '*.c') -ldl`. Put the `bio` binary somewhere on your `PATH`.
 
 ## Quick start
 
@@ -106,7 +106,7 @@ Security notes: paths coming from a repository that point into `.bio` or `.git` 
 
 Testing: `make && bash tests/run.sh` runs the whole suite (about 3 minutes on a phone); `BIO_ONLY="name1 name2" bash tests/run.sh` runs only the named tests. CI builds with `-Wall -Wextra -Werror` on Linux, macOS and MSYS2 and runs once with the address and undefined-behaviour sanitizers.
 
-Building: `make` builds bio with the plugin header taken from `bio_plugin.h`; `cc bio.c -ldl` works too (it uses the copy inside `bio.c`), and `make check` verifies that the two copies are the same.
+Building: `make` builds bio with the plugin header taken from `bio_plugin.h`; `cc bio.c $(find src -name '*.c') -ldl` works too (it uses the copy inside `bio.c`), and `make check` verifies that the two copies are the same.
 
 ## License
 

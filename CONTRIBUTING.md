@@ -6,7 +6,7 @@ Thanks for your interest! bio aims to stay small, readable and dependency-free: 
 
 ```bash
 make
-# or: cc -O2 -Wall -o bio bio.c -ldl
+# or: cc -O2 -Wall -o bio bio.c $(find src -name '*.c') -ldl
 ```
 
 ## Try your change
