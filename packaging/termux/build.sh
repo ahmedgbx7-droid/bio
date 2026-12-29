@@ -12,7 +12,7 @@ TERMUX_PKG_DEPENDS="clang, git"
 TERMUX_PKG_BUILD_IN_SRC=true
 
 termux_step_make() {
-	$CC $CFLAGS $CPPFLAGS $LDFLAGS bio.c -o bio -ldl
+	$CC $CFLAGS $CPPFLAGS $LDFLAGS bio.c $(find src -name '*.c' 2>/dev/null) -o bio -ldl
 }
 
 termux_step_make_install() {
