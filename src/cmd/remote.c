@@ -177,7 +177,8 @@ int cmd_checkpoints(char **a, int n) {
     return bad ? 1 : 0;
 }
 int cmd_watch(char **a, int n) {
-    int sec = 300; if (n && atoi(a[0]) > 0) sec = atoi(a[0]);
+    int sec = 300;
+    if (n) { sec = atoi(a[0]); if (sec <= 0 || a[0][strspn(a[0], "0123456789")]) die("usage: bio watch [seconds]"); }
     mkdir(".bio/checkpoints", 0700);
     printf("watching every %d s (Ctrl-C to stop). checkpoints in .bio/checkpoints/\n", sec);
     for (;;) {

@@ -25,6 +25,8 @@ char *ref_conflict(const char *name) {
     return d ? fmt("%s/...", name) : NULL;
 }
 void ref_conflict_die(const char *name) {
+    if (!strcmp(name, "HEAD") || !strcmp(name, "FETCH_HEAD") || !strcmp(name, "ORIG_HEAD") || !strcmp(name, "MERGE_HEAD"))
+        die("'%s' is a reserved name. Pick another branch name", name);
     char *c = ref_conflict(name);
     if (c) die("cannot create branch '%s': '%s' is already a branch name in the way (a name cannot also be a folder of other names). Pick another name", name, c);
 }
