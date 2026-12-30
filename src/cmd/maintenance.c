@@ -615,6 +615,187 @@ static int sameent(Ent *a, Ent *b) {
 static int pcmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
+/* Split a copy of data into NUL-terminated lines; *count receives how many. */
+static char **split_lines(const char *data, size_t len, int *count) {
+    char **lines = NULL;
+    int n = 0;
+    char *s = xm(len + 1);
+    memcpy(s, data, len);
+    s[len] = 0;
+    for (char *q = s; *q;) {
+        char *e = strchr(q, '\n');
+        if (e)
+            *e = 0;
+        lines = xr(lines, (n + 1) * sizeof(char *));
+        lines[n++] = q;
+        if (!e)
+            break;
+        q = e + 1;
+    }
+    *count = n;
+    return lines;
+}
+
+/* Fallback when git is not installed. It compares only the two sides (the common
+ * base is not used), so every differing region becomes a conflict block.
+ * Returns 1 if any conflict markers were written. */
+static int merge_lines(Buf *m, char **ol, int no, char **tl, int nt) {
+    int io = 0, it = 0, had = 0;
+    while (io < no || it < nt) {
+        if (io < no && it < nt && !strcmp(ol[io], tl[it])) {
+            bf(m, "%s\n", ol[io]);
+            io++;
+            it++;
+            continue;
+        }
+        /* collect a conflict span */
+        int so = io, st = it;
+        while (io < no && (it >= nt || strcmp(ol[io], tl[it])))
+            io++;
+        while (it < nt && (so >= no || (st < nt && strcmp(ol[so < no ? so : no - 1],
+                                                          tl[it])))) { /* advance theirs until match or end */
+            int matched = 0;
+            for (int k = so; k < no; k++)
+                if (!strcmp(ol[k], tl[it])) {
+                    matched = 1;
+                    break;
+                }
+            if (matched && it > st)
+                break;
+            it++;
+        }
+        bs(m, "<<<<<<< yours\n");
+        for (int k = so; k < io; k++)
+            bf(m, "%s\n", ol[k]);
+        bs(m, "=======\n");
+        for (int k = st; k < it; k++)
+            bf(m, "%s\n", tl[k]);
+        bs(m, ">>>>>>> theirs\n");
+        had = 1;
+    }
+    return had;
+}
+
+/* Merge a text file changed on both sides. Returns 1 if it is left in conflict. */
+static int merge_text(const char *p, const Ent *eo, const char *od, size_t lo, const char *td, size_t lt,
+                      const char *bd, size_t lb) {
+    if (have_git()) {
+        char *fo = tmpwrite(od, lo), *ft = tmpwrite(td, lt), *fb = tmpwrite(bd, lb);
+        size_t ml;
+        char *mg = cap(&ml, "git merge-file -p -L yours -L base -L theirs %s %s %s 2>/dev/null", fo, fb, ft);
+        int merged = cap_rc >= 0 && cap_rc < 128, conflicted = 0;
+        if (merged) {
+            no_link_parents(p);
+            wr(p, mg, ml, wt_mode(eo->mode));
+            conflicted = cap_rc > 0;
+        }
+        unlink(fo);
+        unlink(ft);
+        unlink(fb);
+        if (merged)
+            return conflicted;
+    }
+    Buf m = {0};
+    int no, nt;
+    char **ol = split_lines(od, lo, &no), **tl = split_lines(td, lt, &nt);
+    int had = merge_lines(&m, ol, no, tl, nt);
+    free(ol);
+    free(tl);
+    no_link_parents(p);
+    wr(p, m.d, m.n, wt_mode(eo->mode));
+    free(m.d);
+    return had;
+}
+
+/* Apply "their" change to one path. eo/et/eb are ours, theirs and the base entry
+ * (NULL if absent). Returns 1 and describes the problem in list on conflict. */
+static int merge_path(const char *p, Ent *eo, Ent *et, Ent *eb, Buf *list) {
+    if (sameent(eo, et))
+        return 0;
+    if (sameent(eo, eb)) { /* only they changed it */
+        if (et)
+            write_ent(et);
+        else {
+            no_link_parents(p);
+            unlink(p);
+            rmpar(p);
+        }
+        return 0;
+    }
+    if (sameent(et, eb)) /* only we changed it */
+        return 0;
+    if ((eo && eo->mode == 160000) || (et && et->mode == 160000)) {
+        bf(list, "  %s (submodule; kept yours)\n", p);
+        return 1;
+    }
+    if (!eo && et) {
+        write_ent(et);
+        bf(list, "  %s (deleted here, changed there; kept their version)\n", p);
+        return 1;
+    }
+    if (eo && !et) {
+        bf(list, "  %s (changed here, deleted there; kept yours)\n", p);
+        return 1;
+    }
+    if (obj_size(eo->h) > (long long)BIG_FILE || obj_size(et->h) > (long long)BIG_FILE ||
+        (eb && obj_size(eb->h) > (long long)BIG_FILE)) {
+        bf(list, "  %s (big file changed on both sides; kept yours)\n", p);
+        return 1;
+    }
+    size_t lo, lt, lb = 0;
+    char *od = get(eo->h, &lo), *td = get(et->h, &lt), *bd = eb ? get(eb->h, &lb) : xs("");
+    if (memchr(od, 0, lo) || memchr(td, 0, lt)) {
+        bf(list, "  %s (binary; kept yours)\n", p);
+        return 1;
+    }
+    if (!merge_text(p, eo, od, lo, td, lt, bd, lb))
+        return 0;
+    bf(list, "  %s\n", p);
+    return 1;
+}
+
+/* Merge every path of commits oh (ours) and th (theirs) into the working tree.
+ * Returns the number of conflicts. */
+static int merge_files(const char *oh, const char *th, const char *base, Buf *list) {
+    Man o = {0}, t = {0}, b = {0};
+    mload(oh, &o);
+    mload(th, &t);
+    if (base)
+        mload(base, &b);
+    int tot = o.n + t.n + b.n, np = 0;
+    char **names = xm((tot + 1) * sizeof(char *));
+    for (int i = 0; i < o.n; i++)
+        names[np++] = o.e[i].path;
+    for (int i = 0; i < t.n; i++)
+        names[np++] = t.e[i].path;
+    for (int i = 0; i < b.n; i++)
+        names[np++] = b.e[i].path;
+    qsort(names, np, sizeof(char *), pcmp);
+    int conflicts = 0;
+    for (int i = 0; i < np; i++) {
+        if (i && !strcmp(names[i], names[i - 1]))
+            continue;
+        const char *p = names[i];
+        conflicts += merge_path(p, mfind(&o, p), mfind(&t, p), mfind(&b, p), list);
+    }
+    return conflicts;
+}
+
+/* Record a clean merge as a commit with two parents. */
+static void commit_merge(char *oh, char *th, const char *branch) {
+    Man w = {0};
+    scan_all(&w, 1);
+    Buf tb = {0};
+    mser(&w, &tb);
+    char tt[65], out[65];
+    put(tb.d, tb.n, tt);
+    char *par[2] = {oh, th};
+    char *msg = fmt("merge %s", branch);
+    mkcommit(tt, par, 2, msg, out);
+    advance(out);
+    printf("merged %s (%.8s)\n", branch, out);
+}
+
 int cmd_merge(char **a, int n) {
     take_force(&a, &n, 1);
     if (!n)
@@ -643,189 +824,8 @@ int cmd_merge(char **a, int n) {
         printf("fast-forwarded to %.8s\n", th);
         return 0;
     }
-    Man o = {0}, t = {0}, b = {0};
-    mload(oh, &o);
-    mload(th, &t);
-    if (base)
-        mload(base, &b);
-    int tot = o.n + t.n + b.n, np = 0;
-    char **names = xm((tot + 1) * sizeof(char *));
-    for (int i = 0; i < o.n; i++)
-        names[np++] = o.e[i].path;
-    for (int i = 0; i < t.n; i++)
-        names[np++] = t.e[i].path;
-    for (int i = 0; i < b.n; i++)
-        names[np++] = b.e[i].path;
-    qsort(names, np, sizeof(char *), pcmp);
-    int conflicts = 0;
     Buf list = {0};
-    for (int i = 0; i < np; i++) {
-        if (i && !strcmp(names[i], names[i - 1]))
-            continue;
-        const char *p = names[i];
-        Ent *eo = mfind(&o, p), *et = mfind(&t, p), *eb = mfind(&b, p);
-        if (sameent(eo, et))
-            continue;
-        if (sameent(eo, eb)) {
-            if (et)
-                write_ent(et);
-            else {
-                no_link_parents(p);
-                unlink(p);
-                rmpar(p);
-            }
-            continue;
-        }
-        if (sameent(et, eb))
-            continue;
-        if ((eo && eo->mode == 160000) || (et && et->mode == 160000)) {
-            conflicts++;
-            bf(&list, "  %s (submodule; kept yours)\n", p);
-            continue;
-        }
-        if (!eo && et) {
-            write_ent(et);
-            conflicts++;
-            bf(&list, "  %s (deleted here, changed there; kept their version)\n", p);
-            continue;
-        }
-        if (eo && !et) {
-            conflicts++;
-            bf(&list, "  %s (changed here, deleted there; kept yours)\n", p);
-            continue;
-        }
-        if (obj_size(eo->h) > (long long)BIG_FILE || obj_size(et->h) > (long long)BIG_FILE ||
-            (eb && obj_size(eb->h) > (long long)BIG_FILE)) {
-            conflicts++;
-            bf(&list, "  %s (big file changed on both sides; kept yours)\n", p);
-            continue;
-        }
-        size_t lo, lt, lb = 0;
-        char *od = get(eo->h, &lo), *td = get(et->h, &lt), *bd = eb ? get(eb->h, &lb) : xs("");
-        if (memchr(od, 0, lo) || memchr(td, 0, lt)) {
-            conflicts++;
-            bf(&list, "  %s (binary; kept yours)\n", p);
-            continue;
-        }
-        int ok = 0;
-        if (have_git()) {
-            char *fo = tmpwrite(od, lo), *ft = tmpwrite(td, lt), *fb = tmpwrite(bd, lb);
-            size_t ml;
-            char *mg =
-                cap(&ml, "git merge-file -p -L yours -L base -L theirs %s %s %s 2>/dev/null", fo, fb, ft);
-            if (cap_rc >= 0 && cap_rc < 128) {
-                no_link_parents(p);
-                wr(p, mg, ml, wt_mode(eo->mode));
-                ok = 1;
-                if (cap_rc > 0) {
-                    conflicts++;
-                    bf(&list, "  %s\n", p);
-                }
-            }
-            unlink(fo);
-            unlink(ft);
-            unlink(fb);
-        }
-        if (!ok) {
-            /* in-program line-based 3-way: conflict markers per changed region, not the whole file */
-            Buf m = {0};
-            /* split into lines */
-            char **ol = NULL, **tl = NULL, **bl = NULL;
-            int no = 0, nt = 0, nb = 0;
-            {
-                char *s = xm(lo + 1);
-                memcpy(s, od, lo);
-                s[lo] = 0;
-                for (char *q = s; *q;) {
-                    char *e = strchr(q, '\n');
-                    if (e)
-                        *e = 0;
-                    ol = xr(ol, (no + 1) * sizeof(char *));
-                    ol[no++] = q;
-                    if (!e)
-                        break;
-                    q = e + 1;
-                }
-            }
-            {
-                char *s = xm(lt + 1);
-                memcpy(s, td, lt);
-                s[lt] = 0;
-                for (char *q = s; *q;) {
-                    char *e = strchr(q, '\n');
-                    if (e)
-                        *e = 0;
-                    tl = xr(tl, (nt + 1) * sizeof(char *));
-                    tl[nt++] = q;
-                    if (!e)
-                        break;
-                    q = e + 1;
-                }
-            }
-            {
-                char *s = xm(lb + 1);
-                memcpy(s, bd, lb);
-                s[lb] = 0;
-                for (char *q = s; *q;) {
-                    char *e = strchr(q, '\n');
-                    if (e)
-                        *e = 0;
-                    bl = xr(bl, (nb + 1) * sizeof(char *));
-                    bl[nb++] = q;
-                    if (!e)
-                        break;
-                    q = e + 1;
-                }
-            }
-            /* naive region walk: equal lines pass through; differing spans become one conflict block */
-            int io = 0, it = 0, ib = 0, had = 0;
-            while (io < no || it < nt) {
-                if (io < no && it < nt && !strcmp(ol[io], tl[it])) {
-                    bf(&m, "%s\n", ol[io]);
-                    io++;
-                    it++;
-                    while (ib < nb && io > 0 && !strcmp(bl[ib], ol[io - 1]))
-                        ib++;
-                    continue;
-                }
-                /* collect a conflict span */
-                int so = io, st = it;
-                while (io < no && (it >= nt || strcmp(ol[io], tl[it])))
-                    io++;
-                while (it < nt &&
-                       (so >= no || (st < nt && strcmp(ol[so < no ? so : no - 1],
-                                                       tl[it])))) { /* advance theirs until match or end */
-                    int matched = 0;
-                    for (int k = so; k < no; k++)
-                        if (!strcmp(ol[k], tl[it])) {
-                            matched = 1;
-                            break;
-                        }
-                    if (matched && it > st)
-                        break;
-                    it++;
-                }
-                bs(&m, "<<<<<<< yours\n");
-                for (int k = so; k < io; k++)
-                    bf(&m, "%s\n", ol[k]);
-                bs(&m, "=======\n");
-                for (int k = st; k < it; k++)
-                    bf(&m, "%s\n", tl[k]);
-                bs(&m, ">>>>>>> theirs\n");
-                had = 1;
-            }
-            free(ol);
-            free(tl);
-            free(bl);
-            no_link_parents(p);
-            wr(p, m.d, m.n, wt_mode(eo->mode));
-            free(m.d);
-            if (had) {
-                conflicts++;
-                bf(&list, "  %s\n", p);
-            }
-        }
-    }
+    int conflicts = merge_files(oh, th, base, &list);
     if (conflicts) {
         char *s = fmt("%s\n", th);
         wrs(".bio/MERGE_HEAD", s);
@@ -833,17 +833,7 @@ int cmd_merge(char **a, int n) {
         puts("fix them, then run: bio save     (or give up: bio undo)");
         return 1;
     }
-    Man w = {0};
-    scan_all(&w, 1);
-    Buf tb = {0};
-    mser(&w, &tb);
-    char tt[65], out[65];
-    put(tb.d, tb.n, tt);
-    char *par[2] = {oh, th};
-    char *msg = fmt("merge %s", a[0]);
-    mkcommit(tt, par, 2, msg, out);
-    advance(out);
-    printf("merged %s (%.8s)\n", a[0], out);
+    commit_merge(oh, th, a[0]);
     return 0;
 }
 int cmd_who(char **a, int n) {
