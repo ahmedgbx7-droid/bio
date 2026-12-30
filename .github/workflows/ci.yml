@@ -40,9 +40,16 @@ jobs:
           update: true
           install: mingw-w64-ucrt-x86_64-gcc make git
       - name: Build
-        run: make CFLAGS="-O2 -Wall -Wextra -Werror ${{ matrix.extra }}"
+        # job logs need a login; ::error:: lines show up as public annotations
+        run: |
+          set -o pipefail
+          make CFLAGS="-O2 -Wall -Wextra -Werror ${{ matrix.extra }}" 2>&1 | tee build.log ||
+            { grep -E 'error|warning:' build.log | head -10 | sed 's/^/::error::/'; exit 1; }
       - name: Test
-        run: bash tests/run.sh ./bio
+        run: |
+          set -o pipefail
+          bash tests/run.sh ./bio 2>&1 | tee test.log ||
+            { grep -A4 '^FAIL' test.log | head -10 | sed 's/^/::error::/'; exit 1; }
       - name: No-flock build + test
         if: runner.os == 'Linux' && matrix.extra == ''
         run: |
