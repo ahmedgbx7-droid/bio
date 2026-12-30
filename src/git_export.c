@@ -146,7 +146,7 @@ static void tree_build(Ent *e, int n, size_t plen, char out[41]) {
         char g[41];
         if (!sl) {
             if (e[i].mode == 160000)
-                snprintf(g, 41, "%s", e[i].h);
+                snprintf(g, 41, "%.40s", e[i].h);
             else
                 bgit(e[i].h, g);
             hex2raw(g, raw, 20);

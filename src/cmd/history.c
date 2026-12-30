@@ -654,7 +654,7 @@ int cmd_tidy(char **a, int n) {
         while ((f = readdir(E))) {
             if (f->d_name[0] == '.')
                 continue;
-            char full[80];
+            char full[512]; /* two d_name parts */
             snprintf(full, sizeof full, "%s%s", e->d_name, f->d_name);
             if (strlen(full) != 64 || shas(&keep, full)) {
                 kept++;

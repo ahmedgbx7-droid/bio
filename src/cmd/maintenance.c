@@ -91,7 +91,7 @@ int cmd_verify(char **a, int n) {
                 char *fp = fmt("%s/%s", dp, f->d_name);
                 char h[65];
                 if (put_stream(fp, 0, h)) {
-                    char want[80];
+                    char want[512]; /* two d_name parts */
                     snprintf(want, sizeof want, "%s%s", e->d_name, f->d_name);
                     if (strcmp(h, want)) {
                         printf("damaged: %s\n", want);
