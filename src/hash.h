@@ -4,8 +4,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { uint32_t h[5]; uint8_t b[64]; size_t bl; uint64_t n; } S1;
-typedef struct { uint32_t h[8]; uint8_t b[64]; size_t bl; uint64_t n; } S256;
+typedef struct {
+    uint32_t h[5];
+    uint8_t b[64];
+    size_t bl;
+    uint64_t n;
+} S1;
+typedef struct {
+    uint32_t h[8];
+    uint8_t b[64];
+    size_t bl;
+    uint64_t n;
+} S256;
 
 void sha256(const void *d, size_t n, uint8_t o[32]);
 void sha1(const void *d, size_t n, uint8_t o[20]);

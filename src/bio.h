@@ -28,54 +28,98 @@
 #include <signal.h>
 #include <fcntl.h>
 #ifdef __has_include
-# if __has_include(<sys/file.h>) && !defined(BIO_NO_FLOCK)   /* -DBIO_NO_FLOCK tests the pid-file fallback */
-#  include <sys/file.h>
-#  define BIO_HAVE_FLOCK 1
-# endif
+#if __has_include(<sys/file.h>) && !defined(BIO_NO_FLOCK) /* -DBIO_NO_FLOCK tests the pid-file fallback */
+#include <sys/file.h>
+#define BIO_HAVE_FLOCK 1
+#endif
 #endif
 
 #define VERSION "0.5"
 #define PF(a, b) __attribute__((format(printf, a, b)))
-#define BIG_FILE (4u << 20)   /* files bigger than this are streamed, never loaded whole */
+#define BIG_FILE (4u << 20) /* files bigger than this are streamed, never loaded whole */
 
 /* silence strtok deprecation noise on Android clang */
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
-
-typedef struct { char *d; size_t n, c; } Buf;
+typedef struct {
+    char *d;
+    size_t n, c;
+} Buf;
 
 #include "hash.h"
 
-
 /* in-memory g2b during bulk import: avoids one map file + one process per object */
-typedef struct { char (*g)[41]; char (*b)[65]; char *used; int n, c; } GMap;
+typedef struct {
+    char (*g)[41];
+    char (*b)[65];
+    char *used;
+    int n, c;
+} GMap;
 
 /* ================= sets ================= */
-typedef struct { char (*k)[65]; char *used; int n, c; } Set;
+typedef struct {
+    char (*k)[65];
+    char *used;
+    int n, c;
+} Set;
 
 /* ================= manifests (a snapshot = flat list of files) ================= */
-typedef struct { char *path; int mode; char h[65]; } Ent;
-typedef struct { Ent *e; int n, c; } Man;
-typedef struct { char c; char *p; } Chg;
+typedef struct {
+    char *path;
+    int mode;
+    char h[65];
+} Ent;
+typedef struct {
+    Ent *e;
+    int n, c;
+} Man;
+typedef struct {
+    char c;
+    char *p;
+} Chg;
 
 /* ================= commits ================= */
-typedef struct { char tree[65]; char par[16][65]; int np; char *author; char *committer; long ts; char *msg; } Cm;
+typedef struct {
+    char tree[65];
+    char par[16][65];
+    int np;
+    char *author;
+    char *committer;
+    long ts;
+    char *msg;
+} Cm;
 
-typedef struct { char *name; char h[65]; } Ref;
+typedef struct {
+    char *name;
+    char h[65];
+} Ref;
 
 /* ================= working tree ================= */
 /* ---- ignore rules: git semantics (nested .gitignore, !negation, **, dir-only, anchored) ---- */
-typedef struct { char *pat; char *base; int neg, dironly, anchored; } Pat;
+typedef struct {
+    char *pat;
+    char *base;
+    int neg, dironly, anchored;
+} Pat;
 /* .bio/cache: "size mtime_s mtime_ns hash path" - lets bio skip hashing files that did not change */
-typedef struct { char *p; long long sz, ms; long ns; char h[65]; } CE;
+typedef struct {
+    char *p;
+    long long sz, ms;
+    long ns;
+    char h[65];
+} CE;
 typedef struct bio_api {
-    int version; const char *root, *cwd;
-    const char *(*head)(void); const char *(*branch)(void);
-    int (*sh)(const char *, ...); char *(*sh_out)(const char *, ...);
+    int version;
+    const char *root, *cwd;
+    const char *(*head)(void);
+    const char *(*branch)(void);
+    int (*sh)(const char *, ...);
+    char *(*sh_out)(const char *, ...);
     int (*changes)(void (*)(char, const char *, void *), void *);
     char *(*file_at)(const char *, const char *, size_t *);
     int (*history)(int, void (*)(const char *, const char *, long, const char *, void *), void *);
-    int (*save)(const char *); void (*fail)(const char *, ...);
+    int (*save)(const char *);
+    void (*fail)(const char *, ...);
     const char *extensions;
 } bio_api;
 
