@@ -422,7 +422,7 @@ void sync_import_do(void) {
                 ref_set(name, bt);
                 synced_set(name, bt, sha);
                 div_clear(name);
-            }                                    /* only git moved: follow it, even backwards or rewritten */
+            } /* only git moved: follow it, even backwards or rewritten */
             else if (rec && !gmoved && bmoved) { /* only bio moved: export will update git */
             } else if (is_anc(bt, cur)) {        /* bio is ahead; export will update git */
             } else if (is_anc(cur, bt)) {

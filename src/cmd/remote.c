@@ -276,7 +276,8 @@ int cmd_archive(char **a, int n) {
         size_t ln;
         char *d = get(m.e[i].h, &ln);
         if (m.e[i].mode == 120000) {
-            symlink(d, dest);
+            if (symlink(d, dest) != 0)
+                die("cannot create link %s", dest);
         } else
             wr(dest, d, ln, wt_mode(m.e[i].mode));
         free(d);
