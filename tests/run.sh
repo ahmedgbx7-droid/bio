@@ -262,7 +262,25 @@ t_big_files_diff_merge() {     # B5: diff and merge never load a file over BIG_F
   says 'big file changed on both sides' "$BIO" merge other
 }
 
-for f in t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
+t_reserved_names() {   # a branch called HEAD made the git mirror ambiguous
+  fresh; echo 1 > f; "$BIO" save one >/dev/null
+  for n in HEAD FETCH_HEAD ORIG_HEAD MERGE_HEAD; do
+    says 'reserved name' "$BIO" br "$n"; says 'reserved name' "$BIO" sw -c "$n"; says 'reserved name' "$BIO" br -m main "$n"
+  done
+}
+t_watch_seconds() {   # a bad value used to start watching with the default
+  fresh; for v in abc 5x 0 -1; do says 'usage: bio watch' timeout 5 "$BIO" watch "$v"; done
+}
+t_tilde() {
+  fresh; echo 1 > f; "$BIO" save one >/dev/null; echo 2 > f; "$BIO" save two >/dev/null
+  for id in '~1' 'HEAD~1' 'main~1'; do
+    echo x > f; "$BIO" restore "$id" f >/dev/null; [ "$(cat f)" = 1 ]
+  done
+  says one "$BIO" show '~1'; echo 2 > f; says '+2' "$BIO" d '~1' f; "$BIO" archive '~1' out.tar.gz >/dev/null; [ -s out.tar.gz ]
+  must_fail "$BIO" show '~9'; must_fail "$BIO" show '~x'
+}
+
+for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \

@@ -523,7 +523,7 @@ void help(void) {
         "EVERYDAY\n"
         "  bio save [message]       save everything (everything is tracked automatically; --amend rewrites the last one)\n"
         "  bio s [-q|--porcelain]   what changed? (exit code 1 when something is unsaved)\n"
-        "  bio d [file] [a] [b]     show the changes (--stat for a summary; colors and a pager on a terminal)\n"
+        "  bio d [a] [b] [file]     show the changes (--stat for a summary; colors and a pager on a terminal)\n"
         "  bio show [-p] [id]       what one version changed (-p shows the patch)\n"
         "  bio restore <id> <file>  get a file back from an older version\n"
         "  bio verify [--repair]    check that nothing in .bio is damaged (--repair restores blobs from .git)\n"

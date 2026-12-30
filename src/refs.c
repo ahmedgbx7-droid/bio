@@ -175,6 +175,30 @@ void load_refs(void) {
         qsort(refs, nrefs, sizeof(Ref), refcmp);
 }
 int resolve(const char *s, char out[65]) {
+    const char *tilde = strchr(s, '~');
+    if (tilde) { /* "~2", "HEAD~2", "branch~2": that many versions back along the first parent */
+        const char *num = tilde + 1;
+        if (!*num || num[strspn(num, "0123456789")] || strlen(num) > 6)
+            return 0;
+        char *base = fmt("%.*s", (int)(tilde - s), s);
+        int ok;
+        if (!*base || !strcmp(base, "HEAD")) {
+            char *h = head_commit();
+            ok = h != NULL;
+            if (ok)
+                snprintf(out, 65, "%s", h);
+        } else
+            ok = resolve(base, out);
+        free(base);
+        for (int k = atoi(num); ok && k > 0; k--) {
+            Cm c;
+            rcm(out, &c);
+            ok = c.np > 0;
+            if (ok)
+                snprintf(out, 65, "%s", c.par[0]);
+        }
+        return ok;
+    }
     char *r = ref_get(s);
     if (r && strlen(r) == 64) {
         strcpy(out, r);
