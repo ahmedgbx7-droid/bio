@@ -38,7 +38,7 @@ jobs:
         with:
           msystem: MSYS # POSIX layer: bio needs fnmatch.h, fork and friends
           update: true
-          install: gcc make git
+          install: gcc make git diffutils python # the tests use diff, cmp and python3
       - name: Build
         # job logs need a login; ::error:: lines show up as public annotations
         run: |

@@ -12,7 +12,10 @@ git config --global user.name Tester; git config --global user.email t@test.exam
 git config --global init.defaultBranch main
 
 t() { local name=$1; shift; ( set -e; "$@" ) >"$T/out" 2>&1; local rc=$?
-      if [ $rc = 0 ]; then echo "ok   $name"; else echo "FAIL $name (exit $rc)"; sed 's/^/     | /' "$T/out" | head -20; fi; }
+      if [ $rc = 0 ]; then echo "ok   $name"; elif [ $rc = 77 ]; then echo "skip $name: $(tail -1 "$T/out")"; else echo "FAIL $name (exit $rc)"; sed 's/^/     | /' "$T/out" | head -20; fi; }
+# Windows has no POSIX permission bits (MSYS only imitates them), so tests about them cannot mean anything there.
+# bio itself cannot check or set Windows ACLs; that includes the extensions folder check.
+posix_permissions() { case $(uname -s) in MSYS*|MINGW*|CYGWIN*) echo "no POSIX permissions on Windows"; exit 77;; esac; }
 must_fail() { if "$@"; then echo "should have failed: $*"; return 1; fi; }
 fresh() { cd "$(mktemp -d "$T/w.XXXXXX")"; "$BIO" make >/dev/null; "$BIO" who Tester t@test.example >/dev/null; }
 # run a command and look for text in what it prints (stdout + stderr)
@@ -119,6 +122,7 @@ t_identity_cannot_forge_headers() {  # [sec] a name with a line break must not a
   c=$(cat .bio/refs/main); [ "$(grep -c '^author ' ".bio/obj/${c:0:2}/${c:2}")" -eq 1 ]
 }
 t_plugin_folder_permissions() {      # [sec] bio loads code from the extensions folder: it must be yours alone
+  posix_permissions
   fresh; mkdir "$T/open-ext"; chmod 777 "$T/open-ext"
   BIO_EXTENSIONS=$T/open-ext must_fail "$BIO" plugin new hello >/dev/null 2>&1
 }
@@ -155,6 +159,7 @@ t_autosave_secrets_guard() {   # [sec] A1: the automatic save before sw/back/mer
 }
 
 t_unreadable_not_deleted() {   # A3: a file or folder bio cannot read stops the save instead of being saved as deleted
+  posix_permissions
   [ "$(id -u)" = 0 ] && return 0
   fresh; echo a > f; mkdir d; echo b > d/g; mkdir e; echo c > e/h; "$BIO" save one >/dev/null
   before=$(cat .bio/refs/main)
@@ -240,11 +245,13 @@ t_stale_temp_files() {         # B2: old temp files of dead processes are remove
 }
 
 t_plugin_umask_002() {         # B3: with umask 002 the new extensions folder is made 0700 instead of failing the permission check
+  posix_permissions
   fresh; ( umask 002; BIO_EXTENSIONS=$T/new-ext "$BIO" plugin new hello >/dev/null )
   [ "$(stat -c %a "$T/new-ext")" = 700 ] && [ -f "$T/new-ext/hello.c" ]
 }
 
 t_file_modes_follow_umask() {  # B4: restored files get 0666/0777 minus umask; .bio itself is 0700
+  posix_permissions
   fresh; echo a > f; echo '#!/bin/sh' > x.sh; chmod +x x.sh; "$BIO" save one >/dev/null
   [ "$(stat -c %a .bio)" = 700 ]
   id=$("$BIO" l | head -1 | cut -c1-8)
