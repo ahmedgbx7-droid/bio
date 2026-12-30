@@ -12,10 +12,11 @@ git config --global user.name Tester; git config --global user.email t@test.exam
 git config --global init.defaultBranch main
 
 t() { local name=$1; shift; ( set -e; "$@" ) >"$T/out" 2>&1; local rc=$?
-      if [ $rc = 0 ]; then echo "ok   $name"; elif [ $rc = 77 ]; then echo "skip $name: $(tail -1 "$T/out")"; else echo "FAIL $name (exit $rc)"; sed 's/^/     | /' "$T/out" | head -20; fi; }
-# Windows has no POSIX permission bits (MSYS only imitates them), so tests about them cannot mean anything there.
-# bio itself cannot check or set Windows ACLs; that includes the extensions folder check.
-posix_permissions() { case $(uname -s) in MSYS*|MINGW*|CYGWIN*) echo "no POSIX permissions on Windows"; exit 77;; esac; }
+      if [ $rc = 0 ]; then echo "ok   $name"; else echo "FAIL $name (exit $rc)"; sed 's/^/     | /' "$T/out" | head -20; fi; }
+# macOS has BSD tools: no timeout, no touch -d "40 days ago", no stat -c, and sed -i means something else.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+age() { local s=$1; shift; python3 -c 'import os,sys,time; t=time.time()-int(sys.argv[1]); [os.utime(p,(t,t)) for p in sys.argv[2:]]' "$s" "$@"; }
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 must_fail() { if "$@"; then echo "should have failed: $*"; return 1; fi; }
 fresh() { cd "$(mktemp -d "$T/w.XXXXXX")"; "$BIO" make >/dev/null; "$BIO" who Tester t@test.example >/dev/null; }
 # run a command and look for text in what it prints (stdout + stderr)
@@ -122,7 +123,6 @@ t_identity_cannot_forge_headers() {  # [sec] a name with a line break must not a
   c=$(cat .bio/refs/main); [ "$(grep -c '^author ' ".bio/obj/${c:0:2}/${c:2}")" -eq 1 ]
 }
 t_plugin_folder_permissions() {      # [sec] bio loads code from the extensions folder: it must be yours alone
-  posix_permissions
   fresh; mkdir "$T/open-ext"; chmod 777 "$T/open-ext"
   BIO_EXTENSIONS=$T/open-ext must_fail "$BIO" plugin new hello >/dev/null 2>&1
 }
@@ -159,7 +159,6 @@ t_autosave_secrets_guard() {   # [sec] A1: the automatic save before sw/back/mer
 }
 
 t_unreadable_not_deleted() {   # A3: a file or folder bio cannot read stops the save instead of being saved as deleted
-  posix_permissions
   [ "$(id -u)" = 0 ] && return 0
   fresh; echo a > f; mkdir d; echo b > d/g; mkdir e; echo c > e/h; "$BIO" save one >/dev/null
   before=$(cat .bio/refs/main)
@@ -218,15 +217,15 @@ t_reflog() {                   # A6: every ref move is logged, bio reflog shows 
   "$BIO" sw main >/dev/null; "$BIO" br -D tmp >/dev/null
   [ "$("$BIO" reflog all | grep -c ' save ')" -ge 3 ]; says 'ref:main -> ref:tmp' "$BIO" reflog
   grep -q " tmp $cid -" .bio/reflog          # the delete is logged with the old id
-  find .bio/obj -type f -exec touch -d '40 days ago' {} +
+  age $((40*86400)) $(find .bio/obj -type f)
   "$BIO" tidy -y >/dev/null; [ -e ".bio/obj/${cid:0:2}/${cid:2}" ]
-  rm -f .bio/LAST_SAVE .bio/UNDO; sed -i "s/^[0-9]* /1000000 /" .bio/reflog; "$BIO" tidy -y >/dev/null; [ ! -e ".bio/obj/${cid:0:2}/${cid:2}" ]
+  rm -f .bio/LAST_SAVE .bio/UNDO; sed "s/^[0-9]* /1000000 /" .bio/reflog > ../reflog.new; cat ../reflog.new > .bio/reflog; "$BIO" tidy -y >/dev/null; [ ! -e ".bio/obj/${cid:0:2}/${cid:2}" ]
   says '0 problem' "$BIO" verify
 }
 
 t_hook_changes_in_commit() {   # B1: a pre-commit formatter's changes are part of the commit and nothing is left unsaved
   fresh; echo x > g; "$BIO" save first >/dev/null
-  printf '#!/bin/sh\nsed -i "s/foo/FOO/" f\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
+  printf '#!/bin/sh\nsed "s/foo/FOO/" f > f.new && mv f.new f\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
   echo foo > f; "$BIO" save two >/dev/null; [ "$(cat f)" = FOO ]
   says 'everything saved' "$BIO" s
   rm f; "$BIO" undo f >/dev/null; [ "$(cat f)" = FOO ]
@@ -236,29 +235,27 @@ t_stale_temp_files() {         # B2: old temp files of dead processes are remove
   fresh; echo a > f; mkdir sub; "$BIO" save one >/dev/null
   grep -q '\.bio-tmp-\*' .git/info/exclude
   touch sub/.bio-tmp-old sub/.bio-tmp-new .bio/obj/.tmp-4194300 .bio/obj/.imp-4194300 ".bio/obj/.tmp-$$"
-  touch -d '3 hours ago' sub/.bio-tmp-old .bio/obj/.tmp-4194300 .bio/obj/.imp-4194300 ".bio/obj/.tmp-$$"
+  age $((3*3600)) sub/.bio-tmp-old .bio/obj/.tmp-4194300 .bio/obj/.imp-4194300 ".bio/obj/.tmp-$$"
   says 'stale temporary' "$BIO" tidy; [ -e sub/.bio-tmp-old ]
   "$BIO" tidy -y >/dev/null
   [ ! -e sub/.bio-tmp-old ] && [ ! -e .bio/obj/.tmp-4194300 ] && [ ! -e .bio/obj/.imp-4194300 ]
   [ -e sub/.bio-tmp-new ] && [ -e ".bio/obj/.tmp-$$" ]
-  touch -d '3 hours ago' sub/.bio-tmp-new; "$BIO" verify >/dev/null; [ ! -e sub/.bio-tmp-new ]
+  age $((3*3600)) sub/.bio-tmp-new; "$BIO" verify >/dev/null; [ ! -e sub/.bio-tmp-new ]
 }
 
 t_plugin_umask_002() {         # B3: with umask 002 the new extensions folder is made 0700 instead of failing the permission check
-  posix_permissions
   fresh; ( umask 002; BIO_EXTENSIONS=$T/new-ext "$BIO" plugin new hello >/dev/null )
-  [ "$(stat -c %a "$T/new-ext")" = 700 ] && [ -f "$T/new-ext/hello.c" ]
+  [ "$(mode_of "$T/new-ext")" = 700 ] && [ -f "$T/new-ext/hello.c" ]
 }
 
 t_file_modes_follow_umask() {  # B4: restored files get 0666/0777 minus umask; .bio itself is 0700
-  posix_permissions
   fresh; echo a > f; echo '#!/bin/sh' > x.sh; chmod +x x.sh; "$BIO" save one >/dev/null
-  [ "$(stat -c %a .bio)" = 700 ]
+  [ "$(mode_of .bio)" = 700 ]
   id=$("$BIO" l | head -1 | cut -c1-8)
   for u in 022 002 077; do
     rm -f f x.sh; ( umask $u; "$BIO" restore "$id" f x.sh >/dev/null )
     case $u in 022) ef=644; ex=755;; 002) ef=664; ex=775;; 077) ef=600; ex=700;; esac
-    [ "$(stat -c %a f)" = $ef ] && [ "$(stat -c %a x.sh)" = $ex ] || { echo "umask $u: f=$(stat -c %a f) x=$(stat -c %a x.sh)"; return 1; }
+    [ "$(mode_of f)" = $ef ] && [ "$(mode_of x.sh)" = $ex ] || { echo "umask $u: f=$(mode_of f) x=$(mode_of x.sh)"; return 1; }
   done
 }
 
