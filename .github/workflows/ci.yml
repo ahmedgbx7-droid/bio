@@ -23,22 +23,9 @@ jobs:
             extra: "-fsanitize=address,undefined"
           - os: macos-latest
             extra: ""
-          - os: windows-latest
-            shell: 'msys2 {0}'
-            extra: ""
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: ${{ matrix.shell || 'bash' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Setup MSYS2
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MSYS # POSIX layer: bio needs fnmatch.h, fork and friends
-          update: true
-          install: gcc make git diffutils python # the tests use diff, cmp and python3
       - name: Build
         # job logs need a login; ::error:: lines show up as public annotations
         run: |

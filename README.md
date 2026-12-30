@@ -9,7 +9,7 @@ bio keeps its own store (`.bio/`) with SHA-256 snapshots and short commands, and
 - Everything is tracked automatically: no `add`, no staging area.
 - Safety first: `bio save` refuses files that look like secrets (keys, `.env`, tokens).
 - Plugins are single `.c` files that bio compiles for you.
-- Works on Linux, macOS, MSYS2/Cygwin and Termux/Android. No dependencies beyond a C compiler (git is optional but recommended).
+- Works on Linux, macOS and Termux/Android. Windows is not supported. No dependencies beyond a C compiler (git is optional but recommended).
 
 ## Build
 
