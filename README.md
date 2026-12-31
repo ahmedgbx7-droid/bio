@@ -113,7 +113,7 @@ Plugins live outside the repository, so a repository can never ship code that ru
 
 Security notes: paths coming from a repository that point into `.bio` or `.git` (or use `..`) are ignored, bio never writes through symbolic links, and git is kept out of the `.bio` folder (sparse checkout), so a repository can't plant files such as `.bio/secrets-allow`. Files bigger than 4 MB are hashed, saved, restored and exported to the git mirror in chunks, without loading them into memory.
 
-Testing: `make && bash tests/run.sh` runs the whole suite (about 3 minutes on a phone); `BIO_ONLY="name1 name2" bash tests/run.sh` runs only the named tests. CI builds with `-Wall -Wextra -Werror` on Linux, macOS and MSYS2 and runs once with the address and undefined-behaviour sanitizers.
+Testing: `make && bash tests/run.sh` runs the whole suite (about 3 minutes on a phone); `BIO_ONLY="name1 name2" bash tests/run.sh` runs only the named tests. CI builds with `-Wall -Wextra -Werror` on Linux and macOS, and runs once with the address and undefined-behaviour sanitizers.
 
 Building: use `make`. It builds bio with the plugin header taken from `bio_plugin.h`; `make check` verifies that the embedded plugin header matches `bio_plugin.h`.
 
