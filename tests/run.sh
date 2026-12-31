@@ -42,6 +42,19 @@ t_branches_and_merge() {
   must_fail "$BIO" merge other >/dev/null; grep -q '<<<<<<<' f
   printf 'a\nfixed\nc\n' > f; "$BIO" save merged >/dev/null; says 'everything saved' "$BIO" s
 }
+t_merge_without_git() {       # the built-in fallback does a real 3-way merge
+  fresh; mkdir "$T/nogit"; printf '#!/bin/sh\nexit 127\n' > "$T/nogit/git"; chmod +x "$T/nogit/git"
+  export PATH="$T/nogit:$PATH"
+  printf '1\n2\n3\n4\n5\n6\n7\n8\n' > f; printf 'a\nb\nc' > n; printf 'x\ny\nz\n' > c; "$BIO" save base >/dev/null
+  "$BIO" sw -c other >/dev/null
+  printf '1\n2\n3\n4\n5\n6\nSEVEN\n8\nnine\n' > f; printf 'a\nb\nC' > n; printf 'x\ntheirs\nz\n' > c; "$BIO" save other >/dev/null
+  "$BIO" sw main >/dev/null
+  printf '0\n1\nTWO\n3\n5\n6\n7\n8\n' > f; printf 'A\nb\nc' > n; printf 'x\nours\nz\n' > c; "$BIO" save main >/dev/null
+  must_fail "$BIO" merge other >/dev/null
+  printf '0\n1\nTWO\n3\n5\n6\nSEVEN\n8\nnine\n' | cmp - f
+  printf 'A\nb\nC' | cmp - n
+  printf 'x\n<<<<<<< yours\nours\n=======\ntheirs\n>>>>>>> theirs\nz\n' | cmp - c
+}
 t_diff_odd_filename() {      # [sec] a file called -x must not be read as an option by diff
   fresh; echo a > ./-x; "$BIO" save one >/dev/null; echo b > ./-x; says '^+b' "$BIO" d
 }
@@ -284,7 +297,7 @@ t_tilde() {
   must_fail "$BIO" show '~9'; must_fail "$BIO" show '~x'
 }
 
-for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_diff_odd_filename t_branch_names t_import_many_branches \
+for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_merge_without_git t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \

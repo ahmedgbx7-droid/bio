@@ -615,64 +615,143 @@ static int sameent(Ent *a, Ent *b) {
 static int pcmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
-/* Split a copy of data into NUL-terminated lines; *count receives how many. */
-static char **split_lines(const char *data, size_t len, int *count) {
-    char **lines = NULL;
-    int n = 0;
-    char *s = xm(len + 1);
-    memcpy(s, data, len);
-    s[len] = 0;
-    for (char *q = s; *q;) {
-        char *e = strchr(q, '\n');
-        if (e)
-            *e = 0;
-        lines = xr(lines, (n + 1) * sizeof(char *));
-        lines[n++] = q;
-        if (!e)
-            break;
-        q = e + 1;
+/* Built-in 3-way line merge, used when git is not installed. */
+typedef struct {
+    const char *p;
+    size_t n; /* includes the '\n', so a missing final newline counts as a change */
+} Line;
+
+static Line *split_lines(const char *data, size_t len, int *count) {
+    Line *l = NULL;
+    int n = 0, cap_n = 0;
+    for (size_t i = 0; i < len;) {
+        const char *e = memchr(data + i, '\n', len - i);
+        size_t sz = e ? (size_t)(e - (data + i)) + 1 : len - i;
+        if (n == cap_n) {
+            cap_n = cap_n ? cap_n * 2 : 64;
+            l = xr(l, cap_n * sizeof(Line));
+        }
+        l[n].p = data + i;
+        l[n++].n = sz;
+        i += sz;
     }
     *count = n;
-    return lines;
+    return l;
 }
 
-/* Fallback when git is not installed. It compares only the two sides (the common
- * base is not used), so every differing region becomes a conflict block.
- * Returns 1 if any conflict markers were written. */
-static int merge_lines(Buf *m, char **ol, int no, char **tl, int nt) {
-    int io = 0, it = 0, had = 0;
-    while (io < no || it < nt) {
-        if (io < no && it < nt && !strcmp(ol[io], tl[it])) {
-            bf(m, "%s\n", ol[io]);
-            io++;
-            it++;
+static int line_eq(const Line *a, const Line *b) {
+    return a->n == b->n && !memcmp(a->p, b->p, a->n);
+}
+
+/* row[j] = length of the LCS of a[0..na) and b[0..j); rev reads both backwards. */
+static void lcs_row(const Line *a, int na, const Line *b, int nb, int rev, int *row) {
+    memset(row, 0, (nb + 1) * sizeof(int));
+    for (int i = 0; i < na; i++) {
+        const Line *x = &a[rev ? na - 1 - i : i];
+        int diag = 0;
+        for (int j = 1; j <= nb; j++) {
+            int up = row[j];
+            if (line_eq(x, &b[rev ? nb - j : j - 1]))
+                row[j] = diag + 1;
+            else if (row[j - 1] > up)
+                row[j] = row[j - 1];
+            diag = up;
+        }
+    }
+}
+
+/* Set map[i] to the line of b matched with a[i] along a longest common
+ * subsequence (Hirschberg: linear memory). Unmatched entries are left alone. */
+static void lcs_map(const Line *a, int na, const Line *b, int nb, int ai, int bi, int *map) {
+    while (na && nb && line_eq(a, b)) {
+        map[ai++] = bi++;
+        a++, b++, na--, nb--;
+    }
+    while (na && nb && line_eq(&a[na - 1], &b[nb - 1])) {
+        map[ai + na - 1] = bi + nb - 1;
+        na--, nb--;
+    }
+    if (!na || !nb)
+        return;
+    if (na == 1) {
+        for (int j = 0; j < nb; j++)
+            if (line_eq(a, &b[j])) {
+                map[ai] = bi + j;
+                break;
+            }
+        return;
+    }
+    int mid = na / 2, cut = 0;
+    int *f = xm((nb + 1) * sizeof(int)), *r = xm((nb + 1) * sizeof(int));
+    lcs_row(a, mid, b, nb, 0, f);
+    lcs_row(a + mid, na - mid, b, nb, 1, r);
+    for (int j = 1; j <= nb; j++)
+        if (f[j] + r[nb - j] > f[cut] + r[nb - cut])
+            cut = j;
+    free(f);
+    free(r);
+    lcs_map(a, mid, b, cut, ai, bi, map);
+    lcs_map(a + mid, na - mid, b + cut, nb - cut, ai + mid, bi + cut, map);
+}
+
+static int same_span(const Line *a, int na, const Line *b, int nb) {
+    if (na != nb)
+        return 0;
+    for (int i = 0; i < na; i++)
+        if (!line_eq(&a[i], &b[i]))
+            return 0;
+    return 1;
+}
+
+static void put_span(Buf *m, const Line *l, int n) {
+    for (int i = 0; i < n; i++)
+        bf(m, "%.*s", (int)l[i].n, l[i].p);
+}
+
+/* A conflict marker must start on its own line. */
+static void end_line(Buf *m) {
+    if (m->n && m->d[m->n - 1] != '\n')
+        bs(m, "\n");
+}
+
+/* diff3: walk the base; between lines both sides kept, take whichever side
+ * changed. Returns 1 if any conflict markers were written. */
+static int merge_lines(Buf *m, const Line *bl, int nb, const Line *ol, int no, const Line *tl, int nt) {
+    int *mo = xm((nb + 1) * sizeof(int)), *mt = xm((nb + 1) * sizeof(int));
+    for (int i = 0; i < nb; i++)
+        mo[i] = mt[i] = -1;
+    lcs_map(bl, nb, ol, no, 0, 0, mo);
+    lcs_map(bl, nb, tl, nt, 0, 0, mt);
+    int i = 0, o = 0, t = 0, had = 0;
+    while (i < nb || o < no || t < nt) {
+        int k = i;
+        while (k < nb && (mo[k] < 0 || mt[k] < 0))
+            k++;
+        int eo = k < nb ? mo[k] : no, et = k < nb ? mt[k] : nt;
+        if (k == i && eo == o && et == t) { /* unchanged on both sides */
+            put_span(m, &bl[i], 1);
+            i++, o++, t++;
             continue;
         }
-        /* collect a conflict span */
-        int so = io, st = it;
-        while (io < no && (it >= nt || strcmp(ol[io], tl[it])))
-            io++;
-        while (it < nt && (so >= no || (st < nt && strcmp(ol[so < no ? so : no - 1],
-                                                          tl[it])))) { /* advance theirs until match or end */
-            int matched = 0;
-            for (int k = so; k < no; k++)
-                if (!strcmp(ol[k], tl[it])) {
-                    matched = 1;
-                    break;
-                }
-            if (matched && it > st)
-                break;
-            it++;
+        if (same_span(&ol[o], eo - o, &bl[i], k - i))
+            put_span(m, &tl[t], et - t);
+        else if (same_span(&tl[t], et - t, &bl[i], k - i) || same_span(&ol[o], eo - o, &tl[t], et - t))
+            put_span(m, &ol[o], eo - o);
+        else {
+            end_line(m);
+            bs(m, "<<<<<<< yours\n");
+            put_span(m, &ol[o], eo - o);
+            end_line(m);
+            bs(m, "=======\n");
+            put_span(m, &tl[t], et - t);
+            end_line(m);
+            bs(m, ">>>>>>> theirs\n");
+            had = 1;
         }
-        bs(m, "<<<<<<< yours\n");
-        for (int k = so; k < io; k++)
-            bf(m, "%s\n", ol[k]);
-        bs(m, "=======\n");
-        for (int k = st; k < it; k++)
-            bf(m, "%s\n", tl[k]);
-        bs(m, ">>>>>>> theirs\n");
-        had = 1;
+        i = k, o = eo, t = et;
     }
+    free(mo);
+    free(mt);
     return had;
 }
 
@@ -696,9 +775,10 @@ static int merge_text(const char *p, const Ent *eo, const char *od, size_t lo, c
             return conflicted;
     }
     Buf m = {0};
-    int no, nt;
-    char **ol = split_lines(od, lo, &no), **tl = split_lines(td, lt, &nt);
-    int had = merge_lines(&m, ol, no, tl, nt);
+    int no, nt, nb;
+    Line *ol = split_lines(od, lo, &no), *tl = split_lines(td, lt, &nt), *bl = split_lines(bd, lb, &nb);
+    int had = merge_lines(&m, bl, nb, ol, no, tl, nt);
+    free(bl);
     free(ol);
     free(tl);
     no_link_parents(p);
