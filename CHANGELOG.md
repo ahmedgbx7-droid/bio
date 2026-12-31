@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6
+
+- The source is split into files under `src/` and formatted with clang-format; build with `make`.
+- `~N`, `HEAD~N` and `branch~N` work wherever a version is expected.
+- A branch named `HEAD` and invalid `bio watch` intervals are refused.
+- A symlink that cannot be created is reported.
+- Fixed the gcc build on Ubuntu; tests adjusted for macOS tools.
+- Windows support is postponed: Linux, macOS and Termux only.
+
 ## 0.5
 
 - Help text and documentation brought in line with every command and option.
