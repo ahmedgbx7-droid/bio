@@ -25,8 +25,6 @@ const char *home_dir(void) {
     if (hd[0])
         return hd;
     const char *h = getenv("HOME");
-    if (!h || !*h || !strcmp(h, "/"))
-        h = getenv("USERPROFILE"); /* Windows shells (MSYS2, Git Bash, Cygwin) */
     if (!h || !*h || !strcmp(h, "/")) {
         struct passwd *pw = getpwuid(getuid());
         h = (pw && pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : NULL;
@@ -145,9 +143,6 @@ const char *ext_dir(void) {
 #if defined(__APPLE__)
 #define SO_EXT "dylib"
 #define SO_FLAGS "-dynamiclib"
-#elif defined(__CYGWIN__) || defined(__MSYS__) || defined(_WIN32)
-#define SO_EXT "dll"
-#define SO_FLAGS "-shared"
 #else
 #define SO_EXT "so"
 #define SO_FLAGS "-shared -fPIC"
