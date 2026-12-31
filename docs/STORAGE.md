@@ -191,9 +191,10 @@ changes, and writes the new ID. `load_refs()` recursively loads branch files and
 by name.
 
 Branch names cannot conflict as files and directories: Bio cannot have both a branch named
-`a` and branches below `a/`. The reserved names `HEAD`, `FETCH_HEAD`, `ORIG_HEAD`, and
-`MERGE_HEAD` are also rejected. `valid_name()` applies the remaining name restrictions,
-including length, forbidden characters, and unsafe path patterns.
+`a` and branches below `a/`. During branch creation, `ref_conflict_die()` also rejects the
+reserved names `HEAD`, `FETCH_HEAD`, `ORIG_HEAD`, and `MERGE_HEAD`. `valid_name()` applies
+the general name restrictions, including length, forbidden characters, and unsafe path
+patterns; it does not perform the reserved-name check.
 
 ### HEAD
 
