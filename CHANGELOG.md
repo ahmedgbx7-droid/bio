@@ -8,6 +8,10 @@
 - A symlink that cannot be created is reported.
 - Fixed the gcc build on Ubuntu; tests adjusted for macOS tools.
 - Windows support is postponed: Linux, macOS and Termux only.
+- Added a built-in three-way merge that works without git.
+- Added `docs/STORAGE.md` describing Bio objects, manifests, commits, and refs.
+- Updated `README.md` for the `make` build, current `bio help` commands, and CI platforms.
+- Added macOS coverage to the CI workflow.
 
 ## 0.5
 
