@@ -450,6 +450,19 @@ int cmd_ignore(char **a, int n) {
     fclose(f);
     return 0;
 }
+/* One --exclude per pattern line: BSD grep (macOS) has no --exclude-from. */
+static void add_excludes(Buf *b, const char *file) {
+    char *data = rd(file, NULL), *save;
+    if (!data)
+        return;
+    for (char *l = strtok_r(data, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
+        if (*l == '#' || *l == '!')
+            continue;
+        char *q = shq(l);
+        bf(b, " --exclude=%s", q);
+    }
+    free(data);
+}
 int cmd_grep(char **a, int n) {
     const char *usage = "usage: bio grep [-I] [-v <id>] [--] <text>";
     const char *ver = NULL;
@@ -500,11 +513,9 @@ int cmd_grep(char **a, int n) {
         die("cannot go back to your folder");
     Buf b = {0};
     bs(&b, "grep -rnI --exclude-dir=.bio --exclude-dir=.git");
-    /* respect .biignore / .gitignore roughly via --exclude-from if present */
-    if (exists(".biignore"))
-        bs(&b, " --exclude-from=.biignore");
-    if (exists(".gitignore"))
-        bs(&b, " --exclude-from=.gitignore");
+    /* respect .biignore / .gitignore roughly */
+    add_excludes(&b, ".biignore");
+    add_excludes(&b, ".gitignore");
     bs(&b, " --"); /* after every option: what follows is the text and paths */
     for (int i = 0; i < n; i++) {
         char *q = shq(a[i]);
