@@ -1,6 +1,6 @@
 #ifndef BIO_H
 #define BIO_H
-/* bio - simple version control that speaks git.  v0.6
+/* bio - simple version control that speaks git.  v0.6.1
  *
  * bio is its own tool: its own store (.bio/), its own SHA-256 snapshots, its own
  * short commands.  A built-in bridge translates to/from git, so the same folder
@@ -34,7 +34,7 @@
 #endif
 #endif
 
-#define VERSION "0.6"
+#define VERSION "0.6.1"
 #define PF(a, b) __attribute__((format(printf, a, b)))
 #define BIG_FILE (4u << 20) /* files bigger than this are streamed, never loaded whole */
 

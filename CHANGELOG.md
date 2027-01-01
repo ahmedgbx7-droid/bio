@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- Fixed `bio grep` failing when a `.biignore` or `.gitignore` file exists.
+
 ## 0.6
 
 - The source is split into files under `src/` and formatted with clang-format; build with `make`.

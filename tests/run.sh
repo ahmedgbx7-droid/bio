@@ -67,6 +67,12 @@ for i in range(40000): print(i, "ours" if o and i%4==0 else "theirs" if t and i%
   timeout 60 "$BIO" merge other >/dev/null
   gen 1 1 | cmp - f
 }
+t_grep_with_ignore_files() { # the ignore files must stay options, not become the search text
+  fresh; echo needle > a.txt; echo needle > x.log; echo '*.log' > .biignore
+  says 'a.txt:1:needle' "$BIO" grep needle; [ "$("$BIO" grep needle | grep -c x.log)" = 0 ]
+  mv .biignore .gitignore; says 'a.txt:1:needle' "$BIO" grep needle
+  echo -x > d; says 'd:1:-x' "$BIO" grep -- -x
+}
 t_diff_odd_filename() {      # [sec] a file called -x must not be read as an option by diff
   fresh; echo a > ./-x; "$BIO" save one >/dev/null; echo b > ./-x; says '^+b' "$BIO" d
 }
@@ -309,7 +315,7 @@ t_tilde() {
   must_fail "$BIO" show '~9'; must_fail "$BIO" show '~x'
 }
 
-for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_merge_without_git t_merge_without_git_big t_diff_odd_filename t_branch_names t_import_many_branches \
+for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_merge_without_git t_merge_without_git_big t_grep_with_ignore_files t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \

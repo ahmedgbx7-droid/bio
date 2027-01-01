@@ -63,7 +63,7 @@ t_arabic_messages() {   # E10: BIO_LANG=ar translates fixed messages, English st
   fresh; echo a > f; "$BIO" save one >/dev/null
   says 'nothing to undo' "$BIO" undo
   out=$(BIO_LANG=ar "$BIO" undo 2>&1); [ "$out" = "مفيش حاجة تتراجع عنها" ]
-  says 'bio 0.6' "$BIO" --version
+  says 'bio 0.6.1' "$BIO" --version
 }
 t_log_and_grep_options() {   # E5/E6: bio's own log and grep options work (they must not be sent to git)
   fresh; echo hello > a.txt; printf 'hello\0' > b.bin; "$BIO" save one >/dev/null; echo more >> a.txt; "$BIO" save "second thing" >/dev/null

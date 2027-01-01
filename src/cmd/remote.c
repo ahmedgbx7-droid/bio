@@ -499,12 +499,13 @@ int cmd_grep(char **a, int n) {
     if (chdir(origcwd))
         die("cannot go back to your folder");
     Buf b = {0};
-    bs(&b, "grep -rnI --exclude-dir=.bio --exclude-dir=.git --");
+    bs(&b, "grep -rnI --exclude-dir=.bio --exclude-dir=.git");
     /* respect .biignore / .gitignore roughly via --exclude-from if present */
     if (exists(".biignore"))
         bs(&b, " --exclude-from=.biignore");
     if (exists(".gitignore"))
         bs(&b, " --exclude-from=.gitignore");
+    bs(&b, " --"); /* after every option: what follows is the text and paths */
     for (int i = 0; i < n; i++) {
         char *q = shq(a[i]);
         bf(&b, " %s", q);
