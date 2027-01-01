@@ -55,6 +55,18 @@ t_merge_without_git() {       # the built-in fallback does a real 3-way merge
   printf 'A\nb\nC' | cmp - n
   printf 'x\n<<<<<<< yours\nours\n=======\ntheirs\n>>>>>>> theirs\nz\n' | cmp - c
 }
+t_merge_without_git_big() {   # tens of thousands of changed lines must not take minutes
+  fresh; mkdir "$T/nogit-big"; printf '#!/bin/sh\nexit 127\n' > "$T/nogit-big/git"; chmod +x "$T/nogit-big/git"
+  export PATH="$T/nogit-big:$PATH"
+  gen() { python3 -c 'import sys
+o,t=map(int,sys.argv[1:])
+for i in range(40000): print(i, "ours" if o and i%4==0 else "theirs" if t and i%4==2 else "base")' "$@"; }
+  gen 0 0 > f; "$BIO" save base >/dev/null
+  "$BIO" sw -c other >/dev/null; gen 0 1 > f; "$BIO" save other >/dev/null
+  "$BIO" sw main >/dev/null; gen 1 0 > f; "$BIO" save main >/dev/null
+  timeout 60 "$BIO" merge other >/dev/null
+  gen 1 1 | cmp - f
+}
 t_diff_odd_filename() {      # [sec] a file called -x must not be read as an option by diff
   fresh; echo a > ./-x; "$BIO" save one >/dev/null; echo b > ./-x; says '^+b' "$BIO" d
 }
@@ -297,7 +309,7 @@ t_tilde() {
   must_fail "$BIO" show '~9'; must_fail "$BIO" show '~x'
 }
 
-for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_merge_without_git t_diff_odd_filename t_branch_names t_import_many_branches \
+for f in t_reserved_names t_watch_seconds t_tilde t_basic t_undo_from_subfolder t_branches_and_merge t_merge_without_git t_merge_without_git_big t_diff_odd_filename t_branch_names t_import_many_branches \
          t_secrets_name t_secrets_token t_secrets_no_false_hit \
          t_zip_cannot_run_programs t_zip_links_refused t_zip_traversal_refused t_tar_traversal_refused t_clone_option_injection \
          t_planted_temp_link t_hostile_store t_tampered_object t_identity_cannot_forge_headers t_plugin_folder_permissions \

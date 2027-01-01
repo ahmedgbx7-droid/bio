@@ -619,6 +619,7 @@ static int pcmp(const void *a, const void *b) {
 typedef struct {
     const char *p;
     size_t n; /* includes the '\n', so a missing final newline counts as a change */
+    int id;
 } Line;
 
 static Line *split_lines(const char *data, size_t len, int *count) {
@@ -639,35 +640,98 @@ static Line *split_lines(const char *data, size_t len, int *count) {
     return l;
 }
 
+static int line_cmp(const void *x, const void *y) {
+    const Line *a = *(Line *const *)x, *b = *(Line *const *)y;
+    if (a->n != b->n)
+        return a->n < b->n ? -1 : 1;
+    return memcmp(a->p, b->p, a->n);
+}
+
 static int line_eq(const Line *a, const Line *b) {
     return a->n == b->n && !memcmp(a->p, b->p, a->n);
 }
 
-/* row[j] = length of the LCS of a[0..na) and b[0..j); rev reads both backwards. */
-static void lcs_row(const Line *a, int na, const Line *b, int nb, int rev, int *row) {
-    memset(row, 0, (nb + 1) * sizeof(int));
-    for (int i = 0; i < na; i++) {
-        const Line *x = &a[rev ? na - 1 - i : i];
-        int diag = 0;
-        for (int j = 1; j <= nb; j++) {
-            int up = row[j];
-            if (line_eq(x, &b[rev ? nb - j : j - 1]))
-                row[j] = diag + 1;
-            else if (row[j - 1] > up)
-                row[j] = row[j - 1];
-            diag = up;
-        }
+/* Give equal lines equal ids, so the LCS below compares integers. */
+static int number_lines(Line *const *v, int n) {
+    int id = 0;
+    for (int i = 0; i < n; i++) {
+        if (i && !line_eq(v[i - 1], v[i]))
+            id++;
+        v[i]->id = id;
     }
+    return n ? id + 1 : 0;
+}
+
+/* Scratch space shared by every LCS row: where each id occurs in b. */
+typedef struct {
+    int *head, *next, *count;
+    uint64_t **mask; /* ready-made bit masks for ids that are frequent in b */
+} Occ;
+
+/* row[j] = length of the LCS of a[0..na) and b[0..j); rev reads both backwards.
+ * Bit-parallel (Hyyro): 64 lines of b per operation, same values as the
+ * classic table. */
+static void lcs_row(const Line *a, int na, const Line *b, int nb, int rev, int *row, Occ *oc) {
+    int words = (nb + 63) / 64;
+    uint64_t *v = xm(words * sizeof(*v)), *m = xm(words * sizeof(*m));
+    memset(v, 0xff, words * sizeof(*v));
+    memset(m, 0, words * sizeof(*m));
+    for (int j = 0; j < nb; j++) {
+        int id = b[rev ? nb - 1 - j : j].id;
+        oc->next[j] = oc->head[id];
+        oc->head[id] = j;
+        oc->count[id]++;
+    }
+    for (int i = 0; i < na; i++) {
+        int id = a[rev ? na - 1 - i : i].id, h = oc->head[id];
+        if (h < 0)
+            continue;
+        /* Setting one bit per occurrence is cheap for rare lines; a line that
+         * repeats a lot ("}" or blank) gets its mask built once and reused. */
+        int frequent = oc->count[id] > words;
+        uint64_t *use = frequent ? oc->mask[id] : m;
+        if (!use) {
+            use = oc->mask[id] = xm(words * sizeof(*use));
+            memset(use, 0, words * sizeof(*use));
+            for (int j = h; j >= 0; j = oc->next[j])
+                use[j / 64] |= (uint64_t)1 << (j % 64);
+        } else if (!frequent) {
+            for (int j = h; j >= 0; j = oc->next[j])
+                m[j / 64] |= (uint64_t)1 << (j % 64);
+        }
+        uint64_t carry = 0;
+        for (int w = 0; w < words; w++) {
+            uint64_t u = v[w] & use[w], sum = v[w] + u, c = sum < u;
+            sum += carry;
+            c |= sum < carry;
+            v[w] = sum | (v[w] & ~u);
+            carry = c;
+        }
+        if (!frequent)
+            for (int j = h; j >= 0; j = oc->next[j])
+                m[j / 64] = 0;
+    }
+    row[0] = 0;
+    for (int j = 0; j < nb; j++) {
+        row[j + 1] = row[j] + !((v[j / 64] >> (j % 64)) & 1);
+        int id = b[j].id;
+        oc->head[id] = -1;
+        oc->count[id] = 0;
+        free(oc->mask[id]);
+        oc->mask[id] = NULL;
+    }
+    free(v);
+    free(m);
 }
 
 /* Set map[i] to the line of b matched with a[i] along a longest common
  * subsequence (Hirschberg: linear memory). Unmatched entries are left alone. */
-static void lcs_map(const Line *a, int na, const Line *b, int nb, int ai, int bi, int *map) {
-    while (na && nb && line_eq(a, b)) {
+static void lcs_map(const Line *a, int na, const Line *b, int nb, int ai, int bi, int *map, Occ *oc) {
+    while (na && nb && a->id == b->id) {
         map[ai++] = bi++;
         a++, b++, na--, nb--;
     }
-    while (na && nb && line_eq(&a[na - 1], &b[nb - 1])) {
+    while (na && nb && a[na - 1].id == b[nb - 1].id) {
         map[ai + na - 1] = bi + nb - 1;
         na--, nb--;
     }
@@ -675,7 +739,7 @@ static void lcs_map(const Line *a, int na, const Line *b, int nb, int ai, int bi
         return;
     if (na == 1) {
         for (int j = 0; j < nb; j++)
-            if (line_eq(a, &b[j])) {
+            if (a->id == b[j].id) {
                 map[ai] = bi + j;
                 break;
             }
@@ -683,15 +747,15 @@ static void lcs_map(const Line *a, int na, const Line *b, int nb, int ai, int bi
     }
     int mid = na / 2, cut = 0;
     int *f = xm((nb + 1) * sizeof(int)), *r = xm((nb + 1) * sizeof(int));
-    lcs_row(a, mid, b, nb, 0, f);
-    lcs_row(a + mid, na - mid, b, nb, 1, r);
+    lcs_row(a, mid, b, nb, 0, f, oc);
+    lcs_row(a + mid, na - mid, b, nb, 1, r, oc);
     for (int j = 1; j <= nb; j++)
         if (f[j] + r[nb - j] > f[cut] + r[nb - cut])
             cut = j;
     free(f);
     free(r);
-    lcs_map(a, mid, b, cut, ai, bi, map);
-    lcs_map(a + mid, na - mid, b + cut, nb - cut, ai + mid, bi + cut, map);
+    lcs_map(a, mid, b, cut, ai, bi, map, oc);
+    lcs_map(a + mid, na - mid, b + cut, nb - cut, ai + mid, bi + cut, map, oc);
 }
 
 static int same_span(const Line *a, int na, const Line *b, int nb) {
@@ -716,12 +780,32 @@ static void end_line(Buf *m) {
 
 /* diff3: walk the base; between lines both sides kept, take whichever side
  * changed. Returns 1 if any conflict markers were written. */
-static int merge_lines(Buf *m, const Line *bl, int nb, const Line *ol, int no, const Line *tl, int nt) {
+static int merge_lines(Buf *m, Line *bl, int nb, Line *ol, int no, Line *tl, int nt) {
     int *mo = xm((nb + 1) * sizeof(int)), *mt = xm((nb + 1) * sizeof(int));
     for (int i = 0; i < nb; i++)
         mo[i] = mt[i] = -1;
-    lcs_map(bl, nb, ol, no, 0, 0, mo);
-    lcs_map(bl, nb, tl, nt, 0, 0, mt);
+    int all = nb + no + nt, k0 = 0;
+    Line **v = xm((all + 1) * sizeof(*v));
+    for (int i = 0; i < nb; i++)
+        v[k0++] = &bl[i];
+    for (int i = 0; i < no; i++)
+        v[k0++] = &ol[i];
+    for (int i = 0; i < nt; i++)
+        v[k0++] = &tl[i];
+    qsort(v, all, sizeof(*v), line_cmp);
+    int ids = number_lines(v, all);
+    free(v);
+    Occ oc = {xm((ids + 1) * sizeof(int)), xm(((no > nt ? no : nt) + 1) * sizeof(int)),
+              xm((ids + 1) * sizeof(int)), xm((ids + 1) * sizeof(uint64_t *))};
+    memset(oc.head, -1, (ids + 1) * sizeof(int));
+    memset(oc.count, 0, (ids + 1) * sizeof(int));
+    memset(oc.mask, 0, (ids + 1) * sizeof(uint64_t *));
+    lcs_map(bl, nb, ol, no, 0, 0, mo, &oc);
+    lcs_map(bl, nb, tl, nt, 0, 0, mt, &oc);
+    free(oc.head);
+    free(oc.next);
+    free(oc.count);
+    free(oc.mask);
     int i = 0, o = 0, t = 0, had = 0;
     while (i < nb || o < no || t < nt) {
         int k = i;
